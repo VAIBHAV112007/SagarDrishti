@@ -3,3 +3,5 @@
 *.onnx
 *.bin
 backend/weights/
+backend/.venv
+backend/__pycache__
