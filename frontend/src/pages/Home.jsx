@@ -32,6 +32,8 @@ export default function Home() {
 
   const fileInputRef = useRef(null);
   const API_BASE = 'http://127.0.0.1:5000';
+  // const API_BASE = 'http://0.0.0.0:10000';
+  // const API_BASE = 'https://sagardrishti-ai-uiv2.onrender.com/';
 
   const defaultAutoClasses = 'debris, submarine, tyres, metals, anchors, shipwrecks, fish, living plants, animals';
   const highPriorityKeywords = ['debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];

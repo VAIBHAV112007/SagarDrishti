@@ -30,6 +30,8 @@ export default function DriftPrediction() {
   const [predictionData, setPredictionData] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
   const API_BASE = 'http://127.0.0.1:5000';
+  // const API_BASE = 'http://0.0.0.0:10000';
+  // const API_BASE = 'https://sagardrishti-ai-uiv2.onrender.com/';
 
   const handlePredict = async () => {
     setLoading(true); setErrorMsg('');
