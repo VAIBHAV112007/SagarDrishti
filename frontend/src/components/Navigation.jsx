@@ -6,8 +6,8 @@ export default function Navigation() {
   const navItems = [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard },
     { to: '/drift', label: 'Drift Prediction', icon: Wind },
+    { to: '/reports', label: 'Hazard Triage', icon: FileText },
     { to: '/missions', label: 'Bathymetry', icon: Compass },
-    { to: '/reports', label: 'Inspection Reports', icon: FileText },
   ];
 
   return (

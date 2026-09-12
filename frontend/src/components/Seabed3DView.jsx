@@ -145,6 +145,7 @@ function TowfishPath() {
 
 function AnimatedTowfish() {
   const groupRef = useRef();
+  const coneRef = useRef();
 
   useFrame((state) => {
     const t = state.clock.getElapsedTime();
@@ -161,15 +162,84 @@ function AnimatedTowfish() {
       const nextX = Math.sin((mapped + 0.01) * Math.PI * 1.5) * 1.5;
       groupRef.current.lookAt(nextX, y, nextZ);
     }
+
+    if (coneRef.current) {
+      const pulseProgress = (t % 3) / 3;
+      const r = 0.1 + pulseProgress * 25;
+      const scaleY = Math.max(0, (y + 2.0) / 4);
+      coneRef.current.scale.set(r, scaleY, r);
+      if (coneRef.current.children[0]) {
+        coneRef.current.children[0].material.opacity = (1 - pulseProgress) * 0.35;
+      }
+    }
   });
 
   return (
     <group ref={groupRef}>
-      <mesh rotation={[0, 0, 0]}>
-        <capsuleGeometry args={[0.25, 1.2, 8, 16]} />
-        <meshStandardMaterial color="#3b82f6" emissive="#1d4ed8" emissiveIntensity={0.5} metalness={0.6} roughness={0.3} />
-      </mesh>
-      <pointLight color="#60a5fa" intensity={3} distance={6} />
+      {/* Side Scan Sonar Towfish Model */}
+      <group scale={1.5}>
+        {/* Main Body */}
+        <mesh rotation={[Math.PI / 2, 0, 0]}>
+          <cylinderGeometry args={[0.2, 0.2, 1.5, 16, 6]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        
+        {/* Nose Cone */}
+        <mesh position={[0, 0, -0.95]} rotation={[-Math.PI / 2, 0, 0]}>
+          <coneGeometry args={[0.2, 0.4, 16, 3]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+
+        {/* Tail Tube */}
+        <mesh position={[0, 0, 0.95]} rotation={[Math.PI / 2, 0, 0]}>
+          <cylinderGeometry args={[0.08, 0.08, 0.4, 8, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        
+        {/* Tail Fins */}
+        <mesh position={[0, 0.15, 1.0]}>
+          <boxGeometry args={[0.04, 0.3, 0.2, 2, 2, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        <mesh position={[0, -0.15, 1.0]}>
+          <boxGeometry args={[0.04, 0.3, 0.2, 2, 2, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        <mesh position={[0.15, 0, 1.0]}>
+          <boxGeometry args={[0.3, 0.04, 0.2, 2, 2, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        <mesh position={[-0.15, 0, 1.0]}>
+          <boxGeometry args={[0.3, 0.04, 0.2, 2, 2, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+
+        {/* Side Transducer Arrays (Sonar Panels) */}
+        <mesh position={[0.2, 0, 0]}>
+          <boxGeometry args={[0.06, 0.12, 1.0, 2, 2, 4]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+        <mesh position={[-0.2, 0, 0]}>
+          <boxGeometry args={[0.06, 0.12, 1.0, 2, 2, 4]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+
+        {/* Tow Cable Attachment Point */}
+        <mesh position={[0, 0.22, -0.2]}>
+          <boxGeometry args={[0.05, 0.1, 0.2, 2, 2, 2]} />
+          <meshStandardMaterial color="#00ffff" emissive="#00aaff" emissiveIntensity={0.8} wireframe={true} transparent opacity={0.8} />
+        </mesh>
+
+      </group>
+
+      {/* Animated Expanding Sonar Beam (Cone) */}
+      <group ref={coneRef}>
+        <mesh position={[0, -2, 0]}>
+          <coneGeometry args={[1, 4, 32, 1, true]} />
+          <meshBasicMaterial color="#00ffff" transparent opacity={0.25} side={THREE.DoubleSide} depthWrite={false} blending={THREE.AdditiveBlending} />
+        </mesh>
+      </group>
+      <pointLight color="#00ffff" intensity={2} distance={8} />
     </group>
   );
 }

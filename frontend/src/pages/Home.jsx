@@ -22,7 +22,8 @@ export default function Home() {
     selectedFile, setSelectedFile,
     previewUrl, setPreviewUrl,
     detections, setDetections,
-    imageMeta, setImageMeta
+    imageMeta, setImageMeta,
+    globalDetections, setGlobalDetections
   } = useContext(MissionContext);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
@@ -123,9 +124,10 @@ export default function Home() {
         setErrorMsg(res.data.message || 'Detection returned an error.');
       } else {
         const rawDetections = res.data.detections || [];
+        const timestamp = Date.now();
         let parsedDetections = rawDetections.map((d, index) => ({
           ...d,
-          id: d.id || `hazard-${index}`,
+          id: `hazard-${timestamp}-${index}`,
           three_pos: d.three_pos || [
             ((d.bbox?.[0] + d.bbox?.[2]) / 2 - 320) / 15 || (index * 4 - 8),
             2.5,
@@ -189,7 +191,7 @@ export default function Home() {
               }
 
               parsedDetections = [{
-                id: `hazard-0`,
+                id: `hazard-${Date.now()}-0`,
                 bbox: [w * 0.35, h * 0.35, w * 0.65, h * 0.65],
                 classification: forceClass,
                 confidence: parseFloat(conf),
@@ -247,6 +249,7 @@ export default function Home() {
         }
 
         setDetections(parsedDetections);
+        setGlobalDetections(prev => [...prev, ...parsedDetections]);
         if (res.data.image_meta) setImageMeta(res.data.image_meta);
       }
     } catch (err) {
