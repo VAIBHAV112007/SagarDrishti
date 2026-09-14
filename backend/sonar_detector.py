@@ -8,6 +8,16 @@ import numpy as np
 # ─── Classification Rules ────────────────────────────────────────────
 CLASSIFICATION_RULES = [
     {
+        "name": "aircraft",
+        "aspect_ratio": (0.8, 3.5),
+        "solidity": (0.2, 0.7),
+        "extent": (0.2, 0.65),
+        "circularity": (0.05, 0.45),
+        "texture_energy": (20, 200),
+        "relative_area": (0.05, 0.4),
+        "priority": 2,
+    },
+    {
         "name": "ghost fishing net",
         "aspect_ratio": (1.5, 20.0),
         "solidity": (0.15, 0.55),

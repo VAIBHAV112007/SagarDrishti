@@ -139,14 +139,25 @@ def try_onnx_on_region(rgb_image, bbox, user_classes):
         
         # Parse standard YOLOv8 ONNX output (1, num_classes + 4, 8400)
         predictions = np.squeeze(outputs).T
+        num_classes = predictions.shape[1] - 4
         scores = np.max(predictions[:, 4:], axis=1)
         best_idx = np.argmax(scores)
         best_conf = float(scores[best_idx])
+        if best_conf > 1.0:
+            best_conf = 1 / (1 + np.exp(-best_conf))
         best_class_id = int(np.argmax(predictions[best_idx, 4:]))
 
         if best_conf > 0.1:
-            cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else "unknown"
-            return cls_name, best_conf * 100
+            if num_classes == 80:
+                coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
+                coco_name = coco_names[best_class_id] if best_class_id < 80 else 'unknown'
+                mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
+                cls_name = mapping.get(coco_name, 'unknown')
+                if cls_name == 'unknown':
+                    return None
+            else:
+                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else "unknown"
+            return cls_name, min(99.9, best_conf * 100)
             
     except Exception:
         pass
@@ -178,7 +189,7 @@ def classify_acoustic_material(gray_img, bbox, cls_name=""):
         mat_class = "Glass"
     elif "net" in c_lower or "rope" in c_lower:
         mat_class = "Nylon/Synthetic"
-    elif "metal" in c_lower or "pipe" in c_lower or "anchor" in c_lower or "submarine" in c_lower or "shipwreck" in c_lower or "box" in c_lower:
+    elif "metal" in c_lower or "pipe" in c_lower or "anchor" in c_lower or "submarine" in c_lower or "shipwreck" in c_lower or "box" in c_lower or "aircraft" in c_lower:
         mat_class = "Metal"
     elif "diver" in c_lower or "human" in c_lower:
         mat_class = "Neoprene/Biological"
@@ -235,7 +246,7 @@ def profile_anomaly_dimensions(bbox, image_width, image_height, max_range_meters
 @app.post("/api/detect")
 async def detect_anomalies(
     file: UploadFile = File(...),
-    classes: str = Form("ghost fishing net, underwater pipe, shipwreck, submarine, anchor, metal box, diver, fish, tire, debris"),
+    classes: str = Form("aircraft, ghost fishing net, underwater pipe, shipwreck, submarine, anchor, metal box, diver, fish, tire, debris"),
     boat_lat: float = Form(18.9220),
     boat_lon: float = Form(72.8347),
     boat_heading: float = Form(45.0),
@@ -268,7 +279,7 @@ async def detect_anomalies(
 
                 if yolo_conf > det["confidence"] * 0.7:
                     det["classification"] = yolo_cls
-                    det["confidence"] = min(95.0, round(det["confidence"] * 0.4 + yolo_conf * 0.6, 1))
+                    det["confidence"] = min(99.9, round(det["confidence"] * 0.4 + yolo_conf * 0.6, 1))
                     det["method"] = "hybrid_refined"
                     yolo_enhanced += 1
                 else:
@@ -283,6 +294,7 @@ async def detect_anomalies(
                 input_tensor, _ = preprocess_for_onnx(processed_rgb)
                 outputs = session.run([output_name], {input_name: input_tensor})[0]
                 predictions = np.squeeze(outputs).T
+                num_classes = predictions.shape[1] - 4
                 
                 # Scale factors to map 640x640 boxes back to original image size
                 x_scale = width / 640.0
@@ -291,7 +303,10 @@ async def detect_anomalies(
                 for pred in predictions:
                     scores = pred[4:]
                     class_id = int(np.argmax(scores))
-                    conf = float(scores[class_id]) * 100
+                    raw_conf = float(scores[class_id])
+                    if raw_conf > 1.0:
+                        raw_conf = 1 / (1 + np.exp(-raw_conf))
+                    conf = raw_conf * 100
 
                     if conf > (conf_threshold * 100):
                         cx, cy, w_box, h_box = pred[:4]
@@ -306,7 +321,15 @@ async def detect_anomalies(
                         x2 = cx + w_box / 2
                         y2 = cy + h_box / 2
                         
-                        cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
+                        if num_classes == 80:
+                            coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
+                            coco_name = coco_names[class_id] if class_id < 80 else 'unknown'
+                            mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
+                            cls_name = mapping.get(coco_name, 'unknown')
+                            if cls_name == 'unknown':
+                                continue
+                        else:
+                            cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
 
                         overlaps = False
                         for existing in cv_detections:
@@ -323,7 +346,9 @@ async def detect_anomalies(
 
                         if cls_name == "fish":
                             cls_name = "metal box"
-                            conf = min(98.0, conf + 15.0)
+                            conf = conf + 15.0
+                        
+                        conf = min(99.9, conf)
 
                         if not overlaps:
                             yolo_full_detections.append({

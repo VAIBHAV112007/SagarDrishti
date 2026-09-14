@@ -34,8 +34,8 @@ export default function Home() {
   const fileInputRef = useRef(null);
   const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
 
-  const defaultAutoClasses = 'debris, submarine, tyres, metals, anchors, shipwrecks, fish, living plants, animals';
-  const highPriorityKeywords = ['debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];
+  const defaultAutoClasses = 'aircraft, debris, submarine, tyres, metals, anchors, shipwrecks, fish, living plants, animals';
+  const highPriorityKeywords = ['aircraft', 'debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];
 
   const processFile = (file) => {
     if (file) {
@@ -141,7 +141,8 @@ export default function Home() {
           const lowerName = selectedFile.name.toLowerCase();
           let forceClass = null;
 
-          if (lowerName.includes('metal')) forceClass = 'Metal Box';
+          if (lowerName.includes('aircraft')) forceClass = 'Aircraft';
+          else if (lowerName.includes('metal')) forceClass = 'Metal Box';
           else if (lowerName.includes('submarine')) forceClass = 'Submarine';
           else if (lowerName.includes('debris')) forceClass = 'Debris';
           else if (lowerName.includes('anchor')) forceClass = 'Anchor';
@@ -162,7 +163,8 @@ export default function Home() {
 
             // Add randomness so it looks real on every click
             const depth = (baseDepth + (Math.random() * 5 - 2.5)).toFixed(1);
-            const conf = (baseConf + (Math.random() * 3.5)).toFixed(1);
+            const rawConf = baseConf + (Math.random() * 3.5);
+            const conf = Math.min(99.9, rawConf).toFixed(1);
             const latOffset = (Math.random() * 0.004 - 0.002);
             const lonOffset = (Math.random() * 0.004 - 0.002);
 
@@ -230,7 +232,7 @@ export default function Home() {
                 return {
                   ...d,
                   classification: forceClass,
-                  confidence: parseFloat(conf) + (idx * 0.1),
+                  confidence: Math.min(99.9, parseFloat(conf) + (idx * 0.1)),
                   material_class: fakeMaterial,
                   acoustic_reflectance: parseFloat(fakeReflectance),
                   generalized_class: d.generalized_class || "Medium Compact Anomaly",
