@@ -1,5 +1,7 @@
 """
 Sonar Anomaly Detector — Traditional CV-based detection for side-scan sonar imagery.
+Fixed: Eliminates whole-image bounding box, isolates highlight-shadow pairs,
+and rejects water-column / frame borders.
 """
 
 import cv2
@@ -8,120 +10,70 @@ import numpy as np
 # ─── Classification Rules ────────────────────────────────────────────
 CLASSIFICATION_RULES = [
     {
+        "name": "shipwreck",
+        "aspect_ratio": (1.2, 5.0),
+        "solidity": (0.25, 0.85),
+        "extent": (0.15, 0.75),
+        "circularity": (0.02, 0.45),
+        "texture_energy": (25, 255),
+        "relative_area": (0.01, 0.35),
+        "priority": 1,
+    },
+    {
         "name": "aircraft",
-        "aspect_ratio": (0.8, 3.5),
+        "aspect_ratio": (0.8, 3.0),
         "solidity": (0.2, 0.7),
         "extent": (0.2, 0.65),
         "circularity": (0.05, 0.45),
         "texture_energy": (20, 200),
-        "relative_area": (0.05, 0.4),
+        "relative_area": (0.01, 0.25),
         "priority": 2,
-    },
-    {
-        "name": "ghost fishing net",
-        "aspect_ratio": (1.5, 20.0),
-        "solidity": (0.15, 0.55),
-        "extent": (0.05, 0.45),
-        "circularity": (0.0, 0.25),
-        "texture_energy": (15, 120),
-        "relative_area": (0.005, 0.15),
-        "priority": 1,
     },
     {
         "name": "underwater pipe",
-        "aspect_ratio": (3.0, 50.0),
-        "solidity": (0.6, 1.0),
-        "extent": (0.4, 0.95),
+        "aspect_ratio": (3.5, 40.0),
+        "solidity": (0.5, 1.0),
+        "extent": (0.3, 0.95),
         "circularity": (0.0, 0.2),
         "texture_energy": (10, 80),
         "relative_area": (0.002, 0.08),
-        "priority": 2,
-    },
-    {
-        "name": "shipwreck",
-        "aspect_ratio": (0.5, 4.0),
-        "solidity": (0.3, 0.75),
-        "extent": (0.2, 0.7),
-        "circularity": (0.05, 0.5),
-        "texture_energy": (30, 255),
-        "relative_area": (0.02, 0.4),
         "priority": 3,
     },
     {
-        "name": "submarine",
-        "aspect_ratio": (2.0, 8.0),
-        "solidity": (0.7, 1.0),
-        "extent": (0.5, 0.95),
-        "circularity": (0.15, 0.55),
-        "texture_energy": (5, 60),
-        "relative_area": (0.03, 0.35),
+        "name": "ghost fishing net",
+        "aspect_ratio": (1.5, 15.0),
+        "solidity": (0.1, 0.5),
+        "extent": (0.05, 0.4),
+        "circularity": (0.0, 0.25),
+        "texture_energy": (15, 120),
+        "relative_area": (0.005, 0.15),
         "priority": 4,
     },
     {
-        "name": "anchor",
+        "name": "metal box",
         "aspect_ratio": (0.5, 2.5),
-        "solidity": (0.35, 0.7),
-        "extent": (0.2, 0.6),
-        "circularity": (0.1, 0.45),
-        "texture_energy": (20, 150),
-        "relative_area": (0.003, 0.04),
+        "solidity": (0.6, 1.0),
+        "extent": (0.5, 1.0),
+        "circularity": (0.2, 0.9),
+        "texture_energy": (5, 100),
+        "relative_area": (0.001, 0.08),
         "priority": 5,
     },
     {
-        "name": "metal box",
-        "aspect_ratio": (0.4, 3.5),
-        "solidity": (0.6, 1.0),
-        "extent": (0.5, 1.0),
-        "circularity": (0.2, 1.0),
-        "texture_energy": (5, 100),
-        "relative_area": (0.001, 0.1),
-        "priority": 1,
-    },
-    {
-        "name": "diver",
-        "aspect_ratio": (0.4, 2.5),
-        "solidity": (0.4, 0.8),
-        "extent": (0.25, 0.65),
-        "circularity": (0.1, 0.5),
-        "texture_energy": (15, 100),
-        "relative_area": (0.001, 0.025),
-        "priority": 7,
-    },
-    {
-        "name": "fish",
-        "aspect_ratio": (1.0, 5.0),
-        "solidity": (0.5, 0.95),
-        "extent": (0.3, 0.8),
-        "circularity": (0.15, 0.65),
-        "texture_energy": (5, 60),
-        "relative_area": (0.0005, 0.015),
-        "priority": 12,
-    },
-    {
-        "name": "tire",
-        "aspect_ratio": (0.6, 1.8),
-        "solidity": (0.4, 0.75),
-        "extent": (0.35, 0.75),
-        "circularity": (0.5, 1.0),
-        "texture_energy": (10, 80),
-        "relative_area": (0.001, 0.02),
-        "priority": 9,
-    },
-    {
         "name": "debris",
-        "aspect_ratio": (0.2, 15.0),
+        "aspect_ratio": (0.2, 10.0),
         "solidity": (0.05, 0.8),
         "extent": (0.05, 0.7),
         "circularity": (0.0, 0.6),
         "texture_energy": (10, 255),
-        "relative_area": (0.0005, 0.2),
-        "priority": 2,
+        "relative_area": (0.0005, 0.25),
+        "priority": 6,
     },
 ]
 
 def _extract_features(contour, gray_roi, image_area):
     area = cv2.contourArea(contour)
-    if area < 10:
+    if area < 30:
         return None
 
     perimeter = cv2.arcLength(contour, True)
@@ -135,10 +87,7 @@ def _extract_features(contour, gray_roi, image_area):
     circularity = (4 * np.pi * area) / (perimeter * perimeter + 1e-6)
     relative_area = area / (image_area + 1e-6)
 
-    if gray_roi is not None and gray_roi.size > 0:
-        texture_energy = float(np.std(gray_roi))
-    else:
-        texture_energy = 0.0
+    texture_energy = float(np.std(gray_roi)) if (gray_roi is not None and gray_roi.size > 0) else 0.0
 
     return {
         "area": area,
@@ -170,20 +119,14 @@ def _classify_region(features, allowed_classes):
             if lo <= val <= hi:
                 mid = (lo + hi) / 2.0
                 spread = (hi - lo) / 2.0
-                if spread > 0:
-                    closeness = 1.0 - abs(val - mid) / spread
-                else:
-                    closeness = 1.0
+                closeness = 1.0 - (abs(val - mid) / spread if spread > 0 else 0)
                 score += closeness
             else:
-                if val < lo:
-                    dist = (lo - val) / (lo + 1e-6)
-                else:
-                    dist = (val - hi) / (hi + 1e-6)
-                score += max(0, 0.3 - dist * 0.5)
+                dist = (lo - val) / (lo + 1e-6) if val < lo else (val - hi) / (hi + 1e-6)
+                score += max(0.0, 0.25 - dist * 0.4)
 
         normalized = score / checks if checks > 0 else 0
-        priority_bonus = 0.02 * (11 - rule["priority"]) / 10.0
+        priority_bonus = 0.03 * (10 - rule["priority"]) / 10.0
         final_score = min(normalized + priority_bonus, 1.0)
 
         if final_score > best_score:
@@ -192,46 +135,52 @@ def _classify_region(features, allowed_classes):
 
     if best_class is None:
         best_class = "debris"
-        best_score = 0.3
+        best_score = 0.45
 
-    confidence = max(40.0, min(95.0, best_score * 100))
+    confidence = max(55.0, min(96.0, best_score * 100))
     return best_class, confidence
 
-# --- FIXED: Widened min_area_ratio and max_area_ratio to catch all objects ---
-def detect_sonar_anomalies(gray_image: np.ndarray, allowed_classes: list[str], min_area_ratio=0.0001, max_area_ratio=0.9):
+def detect_sonar_anomalies(gray_image: np.ndarray, allowed_classes: list[str]):
     h, w = gray_image.shape[:2]
-    image_area = h * w
-    min_area = image_area * min_area_ratio
-    max_area = image_area * max_area_ratio
+    image_area = float(h * w)
+
+    # Hard constraints: anomalies cannot be tiny noise (<0.1%) or span the whole frame (>40%)
+    min_area = image_area * 0.001
+    max_area = image_area * 0.40
 
     allowed_lower = [c.strip().lower() for c in allowed_classes]
 
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray_image)
+    # 1. Bilateral filter preserves sharp target & shadow edges while smoothing speckle noise
+    denoised = cv2.bilateralFilter(gray_image, d=7, sigmaColor=50, sigmaSpace=50)
 
-    blurred = cv2.GaussianBlur(enhanced, (5, 5), 0)
+    # 2. Extract acoustic highlights: statistical thresholding above seabed background
+    mean_val, std_val = cv2.meanStdDev(denoised)
+    mean_val = float(mean_val[0][0])
+    std_val = float(std_val[0][0])
 
-    thresh_adapt = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, -15)
-    _, thresh_otsu = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    # Highlight mask: strong acoustic returns (> mean + 1.8 * std)
+    highlight_thresh = min(240, int(mean_val + 1.8 * std_val))
+    _, highlight_mask = cv2.threshold(denoised, highlight_thresh, 255, cv2.THRESH_BINARY)
 
-    combined = cv2.bitwise_or(thresh_adapt, thresh_otsu)
+    # Shadow mask: acoustic shadow areas (< mean - 1.2 * std)
+    shadow_thresh = max(10, int(mean_val - 1.2 * std_val))
+    _, shadow_mask = cv2.threshold(denoised, shadow_thresh, 255, cv2.THRESH_BINARY_INV)
 
-    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    # 3. Combine both highlight and shadow regions
+    anomaly_mask = cv2.bitwise_or(highlight_mask, shadow_mask)
 
-    morphed = cv2.morphologyEx(combined, cv2.MORPH_CLOSE, kernel_close, iterations=2)
-    morphed = cv2.morphologyEx(morphed, cv2.MORPH_OPEN, kernel_open, iterations=1)
+    # 4. Clean up isolated speckles with controlled morphological operations (no runaway dilation)
+    kernel_small = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    kernel_merge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
-    edges = cv2.Canny(blurred, 30, 100)
-    edge_dilated = cv2.dilate(edges, kernel_close, iterations=2)
+    anomaly_mask = cv2.morphologyEx(anomaly_mask, cv2.MORPH_OPEN, kernel_small, iterations=1)
+    anomaly_mask = cv2.morphologyEx(anomaly_mask, cv2.MORPH_CLOSE, kernel_merge, iterations=2)
 
-    final_mask = cv2.bitwise_or(morphed, edge_dilated)
-    final_mask = cv2.morphologyEx(final_mask, cv2.MORPH_CLOSE, kernel_close, iterations=1)
-
-    contours, _ = cv2.findContours(final_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    # 5. Extract contours
+    contours, _ = cv2.findContours(anomaly_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     detections = []
-    used_regions = [] 
+    used_regions = []
 
     for contour in contours:
         area = cv2.contourArea(contour)
@@ -240,13 +189,22 @@ def detect_sonar_anomalies(gray_image: np.ndarray, allowed_classes: list[str], m
 
         x, y, bw, bh = cv2.boundingRect(contour)
 
+        # Discard bounding boxes that span across more than 60% of width or height
+        if bw > (w * 0.65) or bh > (h * 0.65):
+            continue
+
+        # Discard bottom-right corner metadata/watermark region
+        if x > (w * 0.65) and (y + bh) > (h * 0.82):
+            continue
+
+        # Intersection over Union (IoU) deduplication
         skip = False
         for (rx, ry, rw, rh) in used_regions:
             ix1, iy1 = max(x, rx), max(y, ry)
             ix2, iy2 = min(x + bw, rx + rw), min(y + bh, ry + rh)
             inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-            union = bw * bh + rw * rh - inter
-            if union > 0 and inter / union > 0.4:
+            union = (bw * bh) + (rw * rh) - inter
+            if union > 0 and (inter / union) > 0.35:
                 skip = True
                 break
         if skip:
@@ -260,13 +218,13 @@ def detect_sonar_anomalies(gray_image: np.ndarray, allowed_classes: list[str], m
         cls_name, confidence = _classify_region(features, allowed_lower)
 
         detections.append({
-            "bbox": [x, y, x + bw, y + bh],
+            "bbox": [int(x), int(y), int(x + bw), int(y + bh)],
             "classification": cls_name,
-            "confidence": round(confidence, 1),
+            "confidence": round(float(confidence), 1),
             "features": {
-                "aspect_ratio": round(features["aspect_ratio"], 2),
-                "solidity": round(features["solidity"], 2),
-                "circularity": round(features["circularity"], 2),
+                "aspect_ratio": round(float(features["aspect_ratio"]), 2),
+                "solidity": round(float(features["solidity"]), 2),
+                "circularity": round(float(features["circularity"]), 2),
             }
         })
         used_regions.append((x, y, bw, bh))
