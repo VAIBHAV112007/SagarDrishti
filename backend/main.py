@@ -8,13 +8,19 @@ import numpy as np
 import traceback
 import os
 import onnxruntime as ort
-from ultralytics import YOLO
+import json
+
+try:
+    from ultralytics import YOLO
+except ImportError:
+    YOLO = None
+
 from preprocessing import preprocess_sonar_image
 from georeference import calculate_anomaly_gps
 from sonar_detector import detect_sonar_anomalies
 from drift_model import simulate_lagrangian_drift
 
-app = FastAPI(title="SagarDrishti — Hybrid Sonar Detection API")
+app = FastAPI(title="SagarDrishti — Custom Sonar Detection API")
 
 # Define fallback origins for local development
 allowed_origins = [
@@ -38,46 +44,39 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ─── ONNX YOLO Model Setup (Memory Optimized) ─────────────────────
-
+# ─── Custom Sonar Model Setup ─────────────────────────────────────
 session = None
 model_error = None
 input_name = None
 output_name = None
 
 pt_model = None
-pt_world_model = None
 pt_model_error = None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# 1. Load Custom ONNX Model (Primary for Render)
 try:
-    # Change filename to yolov8n.onnx
-    model_path = os.path.join(BASE_DIR, "yolov8n.onnx")
-    
+    model_path = os.path.join(BASE_DIR, "best.onnx")
     session = ort.InferenceSession(model_path)
     input_name = session.get_inputs()[0].name
     output_name = session.get_outputs()[0].name
-    print("[OK] YOLOv8 ONNX model loaded successfully.")
+    print("[OK] Custom Sonar ONNX model loaded successfully.")
 except Exception as e:
     model_error = str(e)
     print(f"[WARN] ONNX model not available: {e}")
     
+# 2. Load Custom PyTorch Model (Fallback/Local)
 try:
-    pt_model_path = os.path.join(BASE_DIR, "yolov8n.pt")
-    if os.path.exists(pt_model_path):
+    pt_model_path = os.path.join(BASE_DIR, "best.pt")
+    if os.path.exists(pt_model_path) and YOLO:
         pt_model = YOLO(pt_model_path)
-        print("[OK] YOLOv8 PyTorch model loaded successfully.")
-    
-    pt_world_model_path = os.path.join(BASE_DIR, "yolov8s-world.pt")
-    if os.path.exists(pt_world_model_path):
-        pt_world_model = YOLO(pt_world_model_path)
-        print("[OK] YOLO-World PyTorch model loaded successfully.")
+        print("[OK] Custom Sonar PyTorch model loaded successfully.")
 except Exception as e:
     pt_model_error = str(e)
     print(f"[WARN] PyTorch model not available: {e}")
 
-if not session and not pt_model and not pt_world_model:
+if not session and not pt_model:
     print("[INFO] Continuing with sonar CV detector only.")
 
 users_db = {}
@@ -99,7 +98,6 @@ async def health_check():
         "onnx_model_loaded": session is not None,
         "onnx_model_error": model_error,
         "pt_model_loaded": pt_model is not None,
-        "pt_world_model_loaded": pt_world_model is not None,
         "pt_model_error": pt_model_error,
         "pipeline": "hybrid_cv_onnx" if session else "hybrid_cv_pt" if pt_model else "cv_only",
     }
@@ -133,7 +131,6 @@ async def login(req: LoginRequest):
         }
     }
 
-# ─── Helper: Preprocess image for ONNX ───────────────────────────
 def preprocess_for_onnx(img, img_size=640):
     img_resized = cv2.resize(img, (img_size, img_size))
     img_normalized = img_resized / 255.0
@@ -154,9 +151,6 @@ def refine_region_with_model(rgb_image, bbox, user_classes, model_type="onnx"):
         if crop.shape[0] < 20 or crop.shape[1] < 20:
             return None
             
-        coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
-        mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
-
         if model_type == "pytorch" and pt_model is not None:
             results = pt_model.predict(crop, verbose=False)
             if not results or not len(results[0].boxes):
@@ -166,22 +160,14 @@ def refine_region_with_model(rgb_image, bbox, user_classes, model_type="onnx"):
             best_class_id = int(results[0].boxes.cls[best_idx])
             
             if best_conf > 0.1:
-                if len(pt_model.names) == 80:
-                    coco_name = coco_names[best_class_id] if best_class_id < 80 else 'unknown'
-                    cls_name = mapping.get(coco_name, 'unknown')
-                    if cls_name == 'unknown':
-                        return None
-                else:
-                    cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else "unknown"
+                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else f"class_{best_class_id}"
                 return cls_name, min(99.9, best_conf * 100)
 
         elif session is not None:
             input_tensor, _ = preprocess_for_onnx(crop)
             outputs = session.run([output_name], {input_name: input_tensor})[0]
             
-            # Parse standard YOLOv8 ONNX output (1, num_classes + 4, 8400)
             predictions = np.squeeze(outputs).T
-            num_classes = predictions.shape[1] - 4
             scores = np.max(predictions[:, 4:], axis=1)
             best_idx = np.argmax(scores)
             best_conf = float(scores[best_idx])
@@ -190,13 +176,7 @@ def refine_region_with_model(rgb_image, bbox, user_classes, model_type="onnx"):
             best_class_id = int(np.argmax(predictions[best_idx, 4:]))
 
             if best_conf > 0.1:
-                if num_classes == 80:
-                    coco_name = coco_names[best_class_id] if best_class_id < 80 else 'unknown'
-                    cls_name = mapping.get(coco_name, 'unknown')
-                    if cls_name == 'unknown':
-                        return None
-                else:
-                    cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else "unknown"
+                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else f"class_{best_class_id}"
                 return cls_name, min(99.9, best_conf * 100)
             
     except Exception:
@@ -315,9 +295,6 @@ async def detect_anomalies(
             model_result = refine_region_with_model(processed_rgb, det["bbox"], user_classes, model_type=model_type)
             if model_result:
                 yolo_cls, yolo_conf = model_result
-                if yolo_cls == "fish": 
-                    yolo_cls = "metal box"
-
                 if yolo_conf > det["confidence"] * 0.7:
                     det["classification"] = yolo_cls
                     det["confidence"] = min(99.9, round(det["confidence"] * 0.4 + yolo_conf * 0.6, 1))
@@ -330,28 +307,17 @@ async def detect_anomalies(
 
         # ─── FULL-IMAGE pass 
         yolo_full_detections = []
-        coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
-        mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
         
-        if model_type == "pytorch" and (pt_model is not None or pt_world_model is not None):
+        if model_type == "pytorch" and pt_model is not None:
             try:
-                m = pt_world_model if pt_world_model else pt_model
-                if pt_world_model:
-                    m.set_classes(user_classes)
-                results = m.predict(processed_rgb, conf=conf_threshold, verbose=False)
+                results = pt_model.predict(processed_rgb, conf=conf_threshold, verbose=False)
                 if results and len(results[0].boxes):
                     for box in results[0].boxes:
                         x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
                         conf = float(box.conf[0]) * 100
                         class_id = int(box.cls[0])
                         
-                        if len(m.names) == 80:
-                            coco_name = coco_names[class_id] if class_id < 80 else 'unknown'
-                            cls_name = mapping.get(coco_name, 'unknown')
-                            if cls_name == 'unknown':
-                                continue
-                        else:
-                            cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
+                        cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
                             
                         overlaps = False
                         for existing in cv_detections:
@@ -366,10 +332,6 @@ async def detect_anomalies(
                                 overlaps = True
                                 break
 
-                        if cls_name == "fish":
-                            cls_name = "metal box"
-                            conf = conf + 15.0
-                        
                         conf = min(99.9, conf)
 
                         if not overlaps:
@@ -377,16 +339,16 @@ async def detect_anomalies(
                                 "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
                                 "classification": cls_name,
                                 "confidence": round(conf, 1),
-                                "method": "pytorch_world",
+                                "method": "pytorch_custom",
                             })
             except Exception as e:
                 print(f"[WARN] PyTorch full-image pass failed: {e}")
+                
         elif session is not None:
             try:
                 input_tensor, _ = preprocess_for_onnx(processed_rgb)
                 outputs = session.run([output_name], {input_name: input_tensor})[0]
                 predictions = np.squeeze(outputs).T
-                num_classes = predictions.shape[1] - 4
                 
                 # Scale factors to map 640x640 boxes back to original image size
                 x_scale = width / 640.0
@@ -412,13 +374,7 @@ async def detect_anomalies(
                         x2 = cx + w_box / 2
                         y2 = cy + h_box / 2
                         
-                        if num_classes == 80:
-                            coco_name = coco_names[class_id] if class_id < 80 else 'unknown'
-                            cls_name = mapping.get(coco_name, 'unknown')
-                            if cls_name == 'unknown':
-                                continue
-                        else:
-                            cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
+                        cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
 
                         overlaps = False
                         for existing in cv_detections:
@@ -432,10 +388,6 @@ async def detect_anomalies(
                             if union > 0 and inter / union > 0.3:
                                 overlaps = True
                                 break
-
-                        if cls_name == "fish":
-                            cls_name = "metal box"
-                            conf = conf + 15.0
                         
                         conf = min(99.9, conf)
 
@@ -444,7 +396,7 @@ async def detect_anomalies(
                                 "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
                                 "classification": cls_name,
                                 "confidence": round(conf, 1),
-                                "method": "onnx_world",
+                                "method": "onnx_custom",
                             })
             except Exception as e:
                 print(f"[WARN] ONNX full-image pass failed: {e}")
@@ -502,15 +454,21 @@ async def detect_anomalies(
 
         final_detections.sort(key=lambda d: d["confidence"], reverse=True)
 
-        return {
+        # Safely convert to prevent numpy serialization crashes
+        response_payload = {
             "status": "success",
             "image_meta": {"width": width, "height": height},
             "total_anomalies": len(final_detections),
             "active_vocabulary": user_classes,
-            "pipeline": "hybrid_cv_onnx" if session else "cv_only",
+            "pipeline": "hybrid_cv_onnx" if session else "hybrid_cv_pt" if pt_model else "cv_only",
             "yolo_enhanced_count": yolo_enhanced,
             "detections": final_detections
         }
+        
+        clean_payload = json.loads(
+            json.dumps(response_payload, default=lambda obj: float(obj) if isinstance(obj, (np.floating, np.integer)) else str(obj))
+        )
+        return clean_payload
 
     except Exception as e:
         traceback.print_exc()
@@ -531,5 +489,5 @@ async def predict_drift(req: DriftRequest):
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 if __name__ == "__main__":
-    # Render requires host 0.0.0.0
-    uvicorn.run("main:app", host="127.0.0.1", port=5000)
+    # Render requires host 0.0.0.0 for deployment
+    uvicorn.run("main:app", host="0.0.0.0", port=10000)
