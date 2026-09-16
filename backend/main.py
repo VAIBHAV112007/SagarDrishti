@@ -91,6 +91,10 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
+@app.get("/")
+async def root():
+    return {'status' : 'ok'}
+
 @app.get("/api/health")
 async def health_check():
     return {
@@ -272,7 +276,7 @@ async def detect_anomalies(
     boat_heading: float = Form(45.0),
     max_range_meters: float = Form(50.0),
     conf_threshold: float = Form(0.05),
-    model_type: str = Form("onnx")
+    model_type: str = Form("pytorch")
 ):
     try:
         contents = await file.read()
@@ -489,5 +493,4 @@ async def predict_drift(req: DriftRequest):
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
 if __name__ == "__main__":
-    # Render requires host 0.0.0.0 for deployment
-    uvicorn.run("main:app", host="0.0.0.0", port=10000)
+    uvicorn.run("main:app", host="127.0.0.1", port=5000)
