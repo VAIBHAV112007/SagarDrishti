@@ -3,7 +3,7 @@
 @import "leaflet/dist/leaflet.css";
 
 body {
-  font-family: 'Inter', sans-serif;
+  font-family: inter, sans-serif;
 }
 
 @keyframes fadeIn {

@@ -322,7 +322,7 @@ export default function Home() {
   };
 
   return (
-    <div className="flex flex-col gap-6 w-full font-sans pb-10">
+    <div className="flex flex-col gap-6 w-full font-inter pb-10">
 
       {/* Header */}
       <header className="flex flex-wrap justify-between items-center bg-white border border-slate-200 p-5 rounded-xl shadow-sm gap-4">
