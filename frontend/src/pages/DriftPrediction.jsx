@@ -29,7 +29,8 @@ export default function DriftPrediction() {
   const [days, setDays] = useState(7);
   const [predictionData, setPredictionData] = useState(null);
   const [errorMsg, setErrorMsg] = useState('');
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+  // const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+  const API_BASE = 'http://127.0.0.1:5000';
 
   const handlePredict = async () => {
     setLoading(true); setErrorMsg('');

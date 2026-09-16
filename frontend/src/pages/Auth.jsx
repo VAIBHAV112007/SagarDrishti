@@ -2,7 +2,8 @@ import React, { useState } from 'react';
 import { Building2, Mail, Lock, UserPlus, LogIn, AlertCircle } from 'lucide-react';
 import axios from 'axios';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+// const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+const API_BASE = 'http://127.0.0.1:5000';
 
 export default function Auth({ onAuthSuccess }) {
   const [isLogin, setIsLogin] = useState(true);
@@ -63,7 +64,7 @@ export default function Auth({ onAuthSuccess }) {
   };
 
   return (
-    <div className="flex h-screen w-screen bg-slate-50 items-center justify-center font-sans">
+    <div className="flex h-screen w-screen bg-slate-50 items-center justify-center">
       <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-xl shadow-slate-200/50 p-8 m-4">
 
         {/* Header */}
