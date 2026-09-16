@@ -1,8 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Eye, EyeOff, SlidersHorizontal, Crosshair } from 'lucide-react';
+import { Eye, EyeOff, SlidersHorizontal, Crosshair, Filter } from 'lucide-react';
 
 export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
   const [showBoxes, setShowBoxes] = useState(true);
+  const [enhancedView, setEnhancedView] = useState(true);
   const [minConfidence, setMinConfidence] = useState(0);
   const [hoveredBox, setHoveredBox] = useState(null);
   
@@ -62,10 +63,23 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
   const filteredDetections = detections.filter(d => (d.confidence || 0) >= minConfidence);
 
   return (
-    <div className="flex flex-col h-full w-full relative">
-      {/* Overlay Toolbar */}
-      <div className="absolute top-4 right-4 z-20 bg-slate-900/80 backdrop-blur-md border border-slate-700/50 rounded-lg shadow-lg p-3 flex items-center gap-4 text-xs font-semibold text-slate-200">
-        <div className="flex items-center gap-2">
+    <div className="flex flex-col h-full w-full">
+      
+      {/* 1. Dedicated Toolbar Row (Cleanly separated from the image) */}
+      <div className="mb-4 bg-slate-900 border border-slate-700 rounded-lg p-3 flex justify-between items-center text-xs font-semibold text-slate-200">
+        
+        <div className="flex items-center gap-4">
+          <span className="text-slate-400 uppercase tracking-widest text-[10px]">Overlay Controls</span>
+          
+          {/* Visual Filter Toggle */}
+          <button 
+            onClick={() => setEnhancedView(!enhancedView)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded transition ${enhancedView ? 'bg-indigo-500/20 text-indigo-400 hover:bg-indigo-500/30' : 'bg-slate-700/50 text-slate-400 hover:bg-slate-700'}`}
+          >
+            <Filter className="w-4 h-4" />
+            {enhancedView ? 'Filter ON' : 'Filter OFF'}
+          </button>
+
           <button 
             onClick={() => setShowBoxes(!showBoxes)}
             className={`flex items-center gap-1.5 px-3 py-1.5 rounded transition ${showBoxes ? 'bg-cyan-500/20 text-cyan-400 hover:bg-cyan-500/30' : 'bg-slate-700/50 text-slate-400 hover:bg-slate-700'}`}
@@ -75,23 +89,22 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
           </button>
         </div>
         
-        <div className="h-6 w-px bg-slate-700"></div>
-        
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3 bg-slate-800/50 px-4 py-1.5 rounded border border-slate-700/50">
           <SlidersHorizontal className="w-4 h-4 text-slate-400" />
-          <span className="text-slate-400">Conf &ge; {minConfidence}%</span>
+          <span className="text-slate-400 w-20">Conf &ge; {minConfidence}%</span>
           <input 
             type="range" 
             min="0" 
             max="100" 
             value={minConfidence} 
             onChange={(e) => setMinConfidence(Number(e.target.value))}
-            className="w-24 accent-cyan-500"
+            className="w-32 accent-cyan-500 cursor-pointer"
           />
         </div>
+
       </div>
 
-      {/* Image Container */}
+      {/* 2. Image Container (Now 100% unobstructed) */}
       <div 
         ref={containerRef} 
         className="relative mx-auto border border-slate-700 rounded-md bg-black shadow-[0_0_15px_rgba(0,0,0,0.5)] overflow-hidden"
@@ -107,7 +120,7 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
           src={imageUrl} 
           alt="Sonar Data" 
           onLoad={updateScale}
-          className="max-h-[500px] w-auto opacity-95 block object-contain grayscale-[20%] contrast-125 sepia-[20%] hue-rotate-[180deg]" 
+          className={`max-h-[500px] w-auto block object-contain transition-all duration-300 ${enhancedView ? 'opacity-95 grayscale-[20%] contrast-125 sepia-[20%] hue-rotate-[180deg]' : 'opacity-100'}`} 
         />
         
         {/* Bounding Boxes */}
