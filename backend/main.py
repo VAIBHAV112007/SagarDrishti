@@ -270,13 +270,12 @@ def profile_anomaly_dimensions(bbox, image_width, image_height, max_range_meters
 @app.post("/api/detect")
 async def detect_anomalies(
     file: UploadFile = File(...),
-    classes: str = Form("aircraft, ghost fishing net, underwater pipe, shipwreck, submarine, anchor, metal box, diver, fish, tire, debris"),
     boat_lat: float = Form(18.9220),
     boat_lon: float = Form(72.8347),
     boat_heading: float = Form(45.0),
     max_range_meters: float = Form(50.0),
     conf_threshold: float = Form(0.05),
-    model_type: str = Form("pytorch")
+    model_type: str = Form("pytorch") # Defaulting to pytorch to guarantee best.pt is used
 ):
     try:
         contents = await file.read()
@@ -285,32 +284,20 @@ async def detect_anomalies(
 
         raw_gray, processed_rgb = preprocess_sonar_image(contents)
         height, width, _ = processed_rgb.shape
-        user_classes = [c.strip() for c in classes.split(",") if c.strip()]
+        
+        # ─── 1. Map Roboflow Classes to Tactical Vocabulary ───
+        # Your model returned {0: 'Plane', 1: 'Ship'}. 
+        # We remap them here so the UI displays the professional SIH terms.
+        model_classes = {
+            0: "aircraft",
+            1: "debris",
+            2: "ghost_Net",
+            3: "pipeline",
+            4: "shipwreck"
+        }
 
-        if not user_classes:
-            return JSONResponse(status_code=400, content={"status": "error", "message": "No classes provided.", "detections": []})
-
-        # ─── PRIMARY: Sonar CV anomaly detection 
-        cv_detections = detect_sonar_anomalies(raw_gray, user_classes)
-
-        # ─── SECONDARY: Model refinement on each region 
-        yolo_enhanced = 0
-        for det in cv_detections:
-            model_result = refine_region_with_model(processed_rgb, det["bbox"], user_classes, model_type=model_type)
-            if model_result:
-                yolo_cls, yolo_conf = model_result
-                if yolo_conf > det["confidence"] * 0.7:
-                    det["classification"] = yolo_cls
-                    det["confidence"] = min(99.9, round(det["confidence"] * 0.4 + yolo_conf * 0.6, 1))
-                    det["method"] = "hybrid_refined"
-                    yolo_enhanced += 1
-                else:
-                    det["method"] = "cv_primary"
-            else:
-                det["method"] = "cv_primary"
-
-        # ─── FULL-IMAGE pass 
-        yolo_full_detections = []
+        # ─── 2. Target Acquisition (YOLO AI Only) ───
+        raw_detections = []
         
         if model_type == "pytorch" and pt_model is not None:
             try:
@@ -321,40 +308,24 @@ async def detect_anomalies(
                         conf = float(box.conf[0]) * 100
                         class_id = int(box.cls[0])
                         
-                        cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
-                            
-                        overlaps = False
-                        for existing in cv_detections:
-                            eb = existing["bbox"]
-                            ix1, iy1 = max(x1, eb[0]), max(y1, eb[1])
-                            ix2, iy2 = min(x2, eb[2]), min(y2, eb[3])
-                            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                            area1 = (x2 - x1) * (y2 - y1)
-                            area2 = (eb[2] - eb[0]) * (eb[3] - eb[1])
-                            union = area1 + area2 - inter
-                            if union > 0 and inter / union > 0.3:
-                                overlaps = True
-                                break
-
-                        conf = min(99.9, conf)
-
-                        if not overlaps:
-                            yolo_full_detections.append({
-                                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-                                "classification": cls_name,
-                                "confidence": round(conf, 1),
-                                "method": "pytorch_custom",
-                            })
+                        cls_name = model_classes.get(class_id, f"Anomaly_{class_id}")
+                        
+                        raw_detections.append({
+                            "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                            "classification": cls_name,
+                            "confidence": round(conf, 1),
+                            "method": "yolo_ai_target",
+                        })
             except Exception as e:
-                print(f"[WARN] PyTorch full-image pass failed: {e}")
+                print(f"[WARN] PyTorch inference failed: {e}")
                 
         elif session is not None:
+            # Fallback for ONNX deployment on Render
             try:
                 input_tensor, _ = preprocess_for_onnx(processed_rgb)
                 outputs = session.run([output_name], {input_name: input_tensor})[0]
                 predictions = np.squeeze(outputs).T
                 
-                # Scale factors to map 640x640 boxes back to original image size
                 x_scale = width / 640.0
                 y_scale = height / 640.0
 
@@ -368,8 +339,6 @@ async def detect_anomalies(
 
                     if conf > (conf_threshold * 100):
                         cx, cy, w_box, h_box = pred[:4]
-                        
-                        # Scale back to original image
                         cx, w_box = float(cx * x_scale), float(w_box * x_scale)
                         cy, h_box = float(cy * y_scale), float(h_box * y_scale)
                         
@@ -378,44 +347,91 @@ async def detect_anomalies(
                         x2 = cx + w_box / 2
                         y2 = cy + h_box / 2
                         
-                        cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
-
-                        overlaps = False
-                        for existing in cv_detections:
-                            eb = existing["bbox"]
-                            ix1, iy1 = max(x1, eb[0]), max(y1, eb[1])
-                            ix2, iy2 = min(x2, eb[2]), min(y2, eb[3])
-                            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                            area1 = (x2 - x1) * (y2 - y1)
-                            area2 = (eb[2] - eb[0]) * (eb[3] - eb[1])
-                            union = area1 + area2 - inter
-                            if union > 0 and inter / union > 0.3:
-                                overlaps = True
-                                break
+                        cls_name = model_classes.get(class_id, f"Anomaly_{class_id}")
                         
-                        conf = min(99.9, conf)
-
-                        if not overlaps:
-                            yolo_full_detections.append({
-                                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-                                "classification": cls_name,
-                                "confidence": round(conf, 1),
-                                "method": "onnx_custom",
-                            })
+                        raw_detections.append({
+                            "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                            "classification": cls_name,
+                            "confidence": round(conf, 1),
+                            "method": "onnx_ai_target",
+                        })
             except Exception as e:
-                print(f"[WARN] ONNX full-image pass failed: {e}")
+                print(f"[WARN] ONNX inference failed: {e}")
+        # ... (End of PyTorch/ONNX inference blocks) ...
 
-        all_detections = cv_detections + yolo_full_detections
+        # ─── NEW: Clean up the raw detections (Clipping & NMS) ───
+        cleaned_detections = []
+        # Sort by confidence highest-to-lowest for NMS
+        raw_detections.sort(key=lambda x: x["confidence"], reverse=True)
+
+        for det in raw_detections:
+            x1, y1, x2, y2 = det["bbox"]
+            
+            # 1. Clip coordinates strictly to image boundaries (Fixes the off-screen box)
+            x1 = max(0.0, min(float(width), x1))
+            y1 = max(0.0, min(float(height), y1))
+            x2 = max(0.0, min(float(width), x2))
+            y2 = max(0.0, min(float(height), y2))
+            
+            # Sanity check: discard boxes that got squashed to 0 pixels
+            if (x2 - x1) < 5 or (y2 - y1) < 5:
+                continue
+                
+            # 2. Non-Maximum Suppression / NMS (Fixes the duplicate overlapping boxes)
+            is_duplicate = False
+            for kept in cleaned_detections:
+                kx1, ky1, kx2, ky2 = kept["bbox"]
+                
+                # Calculate Intersection Area
+                ix1, iy1 = max(x1, kx1), max(y1, ky1)
+                ix2, iy2 = min(x2, kx2), min(y2, ky2)
+                inter_area = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                
+                # Calculate Union Area
+                area_current = (x2 - x1) * (y2 - y1)
+                area_kept = (kx2 - kx1) * (ky2 - ky1)
+                union_area = area_current + area_kept - inter_area
+                
+                # If boxes overlap by more than 30%, consider it the same object
+                if union_area > 0 and (inter_area / union_area) > 0.30:
+                    is_duplicate = True
+                    break
+                    
+            if not is_duplicate:
+                det["bbox"] = [x1, y1, x2, y2]
+                cleaned_detections.append(det)
+
+        # Replace raw_detections with our sanitized list
+        raw_detections = cleaned_detections
+
+
+        # ─── 3. Acoustic Profiling (OpenCV Physics) ───
+        # We loop through YOLO's boxes and use OpenCV to measure them
         final_detections = []
         
-        for idx, det in enumerate(all_detections):
+        for idx, det in enumerate(raw_detections):
             x1, y1, x2, y2 = det["bbox"]
             center_x = (x1 + x2) / 2.0
             mid_line = width / 2.0
             
+            # Extract physical properties
+            # Extract physical properties
             mat_class, reflectance = classify_acoustic_material(raw_gray, det["bbox"], det["classification"])
             dim_profile = profile_anomaly_dimensions(det["bbox"], width, height, max_range_meters, det["confidence"], reflectance)
 
+            # ─── Physical Arbiter: Disambiguate Shipwreck vs Debris by Real-World Size ───
+            est_len = dim_profile["length_m"]
+            classification = det["classification"].upper()
+
+            # Rule 1: Objects longer than 15 meters cannot be isolated small debris
+            if classification == "DEBRIS" and est_len >= 15.0:
+                classification = "SHIPWRECK"
+            
+            # Rule 2: Objects under 6 meters are localized debris, not an intact vessel
+            elif classification == "SHIPWRECK" and est_len < 6.0:
+                classification = "DEBRIS"
+
+            # Calculate sonar geometry
             if center_x < mid_line:
                 channel, slant_range = "port", ((mid_line - center_x) / mid_line) * max_range_meters
             else:
@@ -426,16 +442,12 @@ async def detect_anomalies(
             shadow_len_m = round((target_span_x / mid_line) * (max_range_meters * 0.4), 2)
             height_m = round((towfish_altitude * shadow_len_m) / (slant_range + shadow_len_m + 1e-4), 2)
             lat, lon = calculate_anomaly_gps(boat_lat, boat_lon, boat_heading, slant_range, channel)
-            
-            final_class = det["classification"].title()
-            if final_class.lower() in ["debris", "unknown", "object"]:
-                final_class = dim_profile["generalized_class"]
 
             final_detections.append({
                 "id": f"hazard-{idx+1}",
-                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                "bbox": det["bbox"],
                 "confidence": det["confidence"],
-                "classification": final_class,
+                "classification": classification,
                 "generalized_class": dim_profile["generalized_class"],
                 "material_class": mat_class,
                 "acoustic_reflectance": reflectance,
@@ -448,7 +460,7 @@ async def detect_anomalies(
                 "estimated_length_m": dim_profile["length_m"],
                 "estimated_breadth_m": dim_profile["breadth_m"],
                 "gps": {"lat": lat, "lon": lon},
-                "method": det.get("method", "cv_primary"),
+                "method": det["method"],
                 "three_pos": [
                     (center_x - mid_line) / 15.0,
                     0.5,
@@ -458,14 +470,13 @@ async def detect_anomalies(
 
         final_detections.sort(key=lambda d: d["confidence"], reverse=True)
 
-        # Safely convert to prevent numpy serialization crashes
+        # Safely convert to JSON
         response_payload = {
             "status": "success",
             "image_meta": {"width": width, "height": height},
             "total_anomalies": len(final_detections),
-            "active_vocabulary": user_classes,
-            "pipeline": "hybrid_cv_onnx" if session else "hybrid_cv_pt" if pt_model else "cv_only",
-            "yolo_enhanced_count": yolo_enhanced,
+            "active_vocabulary": list(model_classes.values()),
+            "pipeline": "AI_Acquisition_CV_Profiling",
             "detections": final_detections
         }
         
@@ -477,7 +488,6 @@ async def detect_anomalies(
     except Exception as e:
         traceback.print_exc()
         return JSONResponse(status_code=500, content={"status": "error", "message": f"Detection failed: {str(e)}", "detections": []})
-
 class DriftRequest(BaseModel):
     lat: float
     lon: float
