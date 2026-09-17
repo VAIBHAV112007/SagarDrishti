@@ -9,7 +9,8 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
   
   const containerRef = useRef(null);
   const imgRef = useRef(null);
-  const [renderScale, setRenderScale] = useState({ x: 1, y: 1 });
+  // NEW: Track scale and the empty black space (offsets)
+  const [renderParams, setRenderParams] = useState({ scale: 1, offsetX: 0, offsetY: 0 });
 
   // High priority keywords from Home.jsx
   const highPriorityKeywords = ['aircraft', 'debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];
@@ -22,10 +23,33 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
 
   const updateScale = () => {
     if (imgRef.current && imageMeta?.width && imageMeta?.height) {
-      const { clientWidth, clientHeight } = imgRef.current;
-      setRenderScale({
-        x: clientWidth / imageMeta.width,
-        y: clientHeight / imageMeta.height,
+      // 1. Get the EXACT painted box of the img element on the screen
+      const rect = imgRef.current.getBoundingClientRect();
+      
+      // 2. We use the original image dimensions from the backend
+      const naturalW = imageMeta.width;
+      const naturalH = imageMeta.height;
+      
+      // 3. Determine how much the browser scaled the image to make it fit
+      const scaleX = rect.width / naturalW;
+      const scaleY = rect.height / naturalH;
+      
+      // object-contain means the browser uses the SMALLEST scale to fit it all
+      const actualScale = Math.min(scaleX, scaleY);
+      
+      // 4. Calculate the true painted dimensions in pixels
+      const paintedW = naturalW * actualScale;
+      const paintedH = naturalH * actualScale;
+      
+      // 5. Calculate the letterbox/pillarbox offset. 
+      // If the image is horizontally centered in a wider box, offsetX > 0
+      const offsetX = (rect.width - paintedW) / 2;
+      const offsetY = (rect.height - paintedH) / 2;
+      
+      setRenderParams({
+        scale: actualScale,
+        offsetX: offsetX,
+        offsetY: offsetY,
       });
     }
   };
@@ -107,7 +131,7 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
       {/* 2. Image Container (Now 100% unobstructed) */}
       <div 
         ref={containerRef} 
-        className="relative mx-auto border border-slate-700 rounded-md bg-black shadow-[0_0_15px_rgba(0,0,0,0.5)] overflow-hidden"
+        className="relative mx-auto border border-slate-700 rounded-md bg-black shadow-[0_0_15px_rgba(0,0,0,0.5)] overflow-hidden flex items-center justify-center"
       >
         {/* Reticle Overlays */}
         <div className="absolute top-2 left-2 w-4 h-4 border-t-2 border-l-2 border-cyan-500/30 pointer-events-none z-10"></div>
@@ -120,7 +144,7 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
           src={imageUrl} 
           alt="Sonar Data" 
           onLoad={updateScale}
-          className={`max-h-[500px] w-auto block object-contain transition-all duration-300 ${enhancedView ? 'opacity-95 grayscale-[20%] contrast-125 sepia-[20%] hue-rotate-[180deg]' : 'opacity-100'}`} 
+          className={`max-h-[500px] w-full block object-contain transition-all duration-300 ${enhancedView ? 'opacity-95 grayscale-[20%] contrast-125 sepia-[20%] hue-rotate-[180deg]' : 'opacity-100'}`} 
         />
         
         {/* Bounding Boxes */}
@@ -130,10 +154,11 @@ export default function SonarImageOverlay({ imageUrl, imageMeta, detections }) {
           const high = isHighPriority(d.classification);
           const [x1, y1, x2, y2] = d.bbox;
           
-          const renderedX = x1 * renderScale.x;
-          const renderedY = y1 * renderScale.y;
-          const renderedW = (x2 - x1) * renderScale.x;
-          const renderedH = (y2 - y1) * renderScale.y;
+          // NEW: Apply scale and shift by the letterbox offset
+          const renderedX = (x1 * renderParams.scale) + renderParams.offsetX;
+          const renderedY = (y1 * renderParams.scale) + renderParams.offsetY;
+          const renderedW = (x2 - x1) * renderParams.scale;
+          const renderedH = (y2 - y1) * renderParams.scale;
 
           const isHovered = hoveredBox === i;
           
