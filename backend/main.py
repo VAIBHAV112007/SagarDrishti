@@ -507,6 +507,15 @@ class DriftRequest(BaseModel):
     lon: float
     days: int = 7
 
+@app.post("/api/predict-drift")
+async def predict_drift(req: DriftRequest):
+    try:
+        result = simulate_lagrangian_drift(req.lat, req.lon, req.days)
+        return {"status": "success", "data": result}
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
+
 class ExportDossierRequest(BaseModel):
     format: str  # "pdf", "json", "csv"
     included_sections: List[str]  # e.g., ["metadata", "targets", "imagery", "drift", "triage"]
