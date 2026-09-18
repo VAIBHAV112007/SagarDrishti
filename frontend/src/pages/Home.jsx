@@ -14,6 +14,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import Seabed3DView from '../components/Seabed3DView';
 import SonarImageOverlay from '../components/SonarImageOverlay';
+import ExportDossierModal from '../components/ExportDossierModal';
 import { generateSonarPdfReport } from '../utils/generatePdfReport';
 import { MissionContext } from '../context/MissionContext';
 
@@ -31,6 +32,7 @@ export default function Home() {
   const [isDragOver, setIsDragOver] = useState(false);
   const [detectionMode, setDetectionMode] = useState('auto'); // 'auto' | 'manual'
   const [manualClasses, setManualClasses] = useState('debris, submarine, tyre, metal, anchor, shipwreck');
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const fileInputRef = useRef(null);
   // const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
@@ -544,7 +546,7 @@ export default function Home() {
             </div>
             <div className="p-4 border-t border-slate-200 bg-slate-50 rounded-b-xl flex flex-col gap-3">
               <h3 className="text-xs font-bold text-slate-500 uppercase">Reporting Engine</h3>
-              <button onClick={handleExportPDF} className="w-full bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2 rounded flex items-center justify-center gap-2 transition text-sm cursor-pointer shadow-md shadow-slate-900/10">
+              <button onClick={() => setIsExportModalOpen(true)} className="w-full bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2 rounded flex items-center justify-center gap-2 transition text-sm cursor-pointer shadow-md shadow-slate-900/10">
                 <FileText className="w-4 h-4" /> Export Operations Dossier
               </button>
             </div>
@@ -586,6 +588,23 @@ export default function Home() {
         </div>
         <Seabed3DView detections={detections} />
       </div>
+
+      {/* Dynamic Multi-Format Mission Dossier Export Modal */}
+      <ExportDossierModal
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        missionMetadata={{
+          surveyArea: 'Sector A-17 Zone',
+          frequency: '50 kHz',
+          range: 'Auto Swath (50m)',
+          model: detectionMode.toUpperCase(),
+          latitude: 18.9220,
+          longitude: 72.8347
+        }}
+        detections={detections}
+        previewUrl={previewUrl}
+        apiBase={API_BASE}
+      />
 
     </div>
   );
