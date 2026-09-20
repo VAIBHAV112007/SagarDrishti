@@ -35,8 +35,8 @@ export default function Home() {
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const fileInputRef = useRef(null);
-  // const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
-  const API_BASE = 'http://127.0.0.1:5000';
+  const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+  // const API_BASE = 'http://127.0.0.1:5000';
 
   const defaultAutoClasses = 'aircraft, debris, submarine, tyres, metals, anchors, shipwrecks, fish, living plants, animals';
   const highPriorityKeywords = ['aircraft', 'debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];
