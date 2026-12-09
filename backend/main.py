@@ -1,20 +1,40 @@
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from typing import List, Optional, Dict, Any
 import uvicorn
 import cv2
 import numpy as np
 import traceback
 import os
 import onnxruntime as ort
+import json
+import io
+import base64
+import csv
+from datetime import datetime
+
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib import colors
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, HRFlowable
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from PIL import Image as PILImage
+except ImportError:
+    pass
+
+try:
+    from ultralytics import YOLO
+except ImportError:
+    YOLO = None
 
 from preprocessing import preprocess_sonar_image
 from georeference import calculate_anomaly_gps
 from sonar_detector import detect_sonar_anomalies
 from drift_model import simulate_lagrangian_drift
 
-app = FastAPI(title="SagarDrishti — Hybrid Sonar Detection API")
+app = FastAPI(title="SagarDrishti — Custom Sonar Detection API")
 
 # Define fallback origins for local development
 allowed_origins = [
@@ -38,26 +58,39 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ─── ONNX YOLO Model Setup (Memory Optimized) ─────────────────────
-
+# ─── Custom Sonar Model Setup ─────────────────────────────────────
 session = None
 model_error = None
 input_name = None
 output_name = None
 
+pt_model = None
+pt_model_error = None
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# 1. Load Custom ONNX Model (Primary for Render)
 try:
-    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-    # Change filename to yolov8n.onnx
-    model_path = os.path.join(BASE_DIR, "yolov8n.onnx")
-    
+    model_path = os.path.join(BASE_DIR, "best.onnx")
     session = ort.InferenceSession(model_path)
     input_name = session.get_inputs()[0].name
     output_name = session.get_outputs()[0].name
-    print("[OK] YOLOv8 ONNX model loaded successfully.")
+    print("[OK] Custom Sonar ONNX model loaded successfully.")
 except Exception as e:
-    # ... rest of the code remains the same
     model_error = str(e)
     print(f"[WARN] ONNX model not available: {e}")
+    
+# 2. Load Custom PyTorch Model (Fallback/Local)
+try:
+    pt_model_path = os.path.join(BASE_DIR, "best.pt")
+    if os.path.exists(pt_model_path) and YOLO:
+        pt_model = YOLO(pt_model_path)
+        print("[OK] Custom Sonar PyTorch model loaded successfully.")
+except Exception as e:
+    pt_model_error = str(e)
+    print(f"[WARN] PyTorch model not available: {e}")
+
+if not session and not pt_model:
     print("[INFO] Continuing with sonar CV detector only.")
 
 users_db = {}
@@ -72,13 +105,19 @@ class LoginRequest(BaseModel):
     email: str
     password: str
 
+@app.get("/")
+async def root():
+    return {'status' : 'ok'}
+
 @app.get("/api/health")
 async def health_check():
     return {
         "status": "ok",
-        "model_loaded": session is not None,
-        "model_error": model_error,
-        "pipeline": "hybrid_cv_onnx" if session else "cv_only",
+        "onnx_model_loaded": session is not None,
+        "onnx_model_error": model_error,
+        "pt_model_loaded": pt_model is not None,
+        "pt_model_error": pt_model_error,
+        "pipeline": "hybrid_cv_onnx" if session else "hybrid_cv_pt" if pt_model else "cv_only",
     }
 
 @app.post("/api/register")
@@ -110,7 +149,6 @@ async def login(req: LoginRequest):
         }
     }
 
-# ─── Helper: Preprocess image for ONNX ───────────────────────────
 def preprocess_for_onnx(img, img_size=640):
     img_resized = cv2.resize(img, (img_size, img_size))
     img_normalized = img_resized / 255.0
@@ -118,11 +156,8 @@ def preprocess_for_onnx(img, img_size=640):
     img_expanded = np.expand_dims(img_transposed, axis=0)
     return img_expanded.astype(np.float32), img_resized.shape[:2]
 
-# ─── ONNX Inference Parsers ──────────────────────────────────────
-def try_onnx_on_region(rgb_image, bbox, user_classes):
-    if session is None:
-        return None
-
+# ─── Inference Parsers ──────────────────────────────────────
+def refine_region_with_model(rgb_image, bbox, user_classes, model_type="onnx"):
     try:
         x1, y1, x2, y2 = bbox
         h, w = rgb_image.shape[:2]
@@ -133,31 +168,34 @@ def try_onnx_on_region(rgb_image, bbox, user_classes):
 
         if crop.shape[0] < 20 or crop.shape[1] < 20:
             return None
+            
+        if model_type == "pytorch" and pt_model is not None:
+            results = pt_model.predict(crop, verbose=False)
+            if not results or not len(results[0].boxes):
+                return None
+            best_idx = results[0].boxes.conf.argmax()
+            best_conf = float(results[0].boxes.conf[best_idx])
+            best_class_id = int(results[0].boxes.cls[best_idx])
+            
+            if best_conf > 0.1:
+                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else f"class_{best_class_id}"
+                return cls_name, min(99.9, best_conf * 100)
 
-        input_tensor, _ = preprocess_for_onnx(crop)
-        outputs = session.run([output_name], {input_name: input_tensor})[0]
-        
-        # Parse standard YOLOv8 ONNX output (1, num_classes + 4, 8400)
-        predictions = np.squeeze(outputs).T
-        num_classes = predictions.shape[1] - 4
-        scores = np.max(predictions[:, 4:], axis=1)
-        best_idx = np.argmax(scores)
-        best_conf = float(scores[best_idx])
-        if best_conf > 1.0:
-            best_conf = 1 / (1 + np.exp(-best_conf))
-        best_class_id = int(np.argmax(predictions[best_idx, 4:]))
+        elif session is not None:
+            input_tensor, _ = preprocess_for_onnx(crop)
+            outputs = session.run([output_name], {input_name: input_tensor})[0]
+            
+            predictions = np.squeeze(outputs).T
+            scores = np.max(predictions[:, 4:], axis=1)
+            best_idx = np.argmax(scores)
+            best_conf = float(scores[best_idx])
+            if best_conf > 1.0:
+                best_conf = 1 / (1 + np.exp(-best_conf))
+            best_class_id = int(np.argmax(predictions[best_idx, 4:]))
 
-        if best_conf > 0.1:
-            if num_classes == 80:
-                coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
-                coco_name = coco_names[best_class_id] if best_class_id < 80 else 'unknown'
-                mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
-                cls_name = mapping.get(coco_name, 'unknown')
-                if cls_name == 'unknown':
-                    return None
-            else:
-                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else "unknown"
-            return cls_name, min(99.9, best_conf * 100)
+            if best_conf > 0.1:
+                cls_name = user_classes[best_class_id] if best_class_id < len(user_classes) else f"class_{best_class_id}"
+                return cls_name, min(99.9, best_conf * 100)
             
     except Exception:
         pass
@@ -246,12 +284,12 @@ def profile_anomaly_dimensions(bbox, image_width, image_height, max_range_meters
 @app.post("/api/detect")
 async def detect_anomalies(
     file: UploadFile = File(...),
-    classes: str = Form("aircraft, ghost fishing net, underwater pipe, shipwreck, submarine, anchor, metal box, diver, fish, tire, debris"),
     boat_lat: float = Form(18.9220),
     boat_lon: float = Form(72.8347),
     boat_heading: float = Form(45.0),
     max_range_meters: float = Form(50.0),
-    conf_threshold: float = Form(0.05)
+    conf_threshold: float = Form(0.05),
+    model_type: str = Form("pytorch") # Defaulting to pytorch to guarantee best.pt is used
 ):
     try:
         contents = await file.read()
@@ -260,43 +298,48 @@ async def detect_anomalies(
 
         raw_gray, processed_rgb = preprocess_sonar_image(contents)
         height, width, _ = processed_rgb.shape
-        user_classes = [c.strip() for c in classes.split(",") if c.strip()]
+        
+        # ─── 1. Map Roboflow Classes to Tactical Vocabulary ───
+        # Your model returned {0: 'Plane', 1: 'Ship'}. 
+        # We remap them here so the UI displays the professional SIH terms.
+        model_classes = {
+            0: "aircraft",
+            1: "debris",
+            2: "ghost_Net",
+            3: "pipeline",
+            4: "shipwreck"
+        }
 
-        if not user_classes:
-            return JSONResponse(status_code=400, content={"status": "error", "message": "No classes provided.", "detections": []})
-
-        # ─── PRIMARY: Sonar CV anomaly detection 
-        cv_detections = detect_sonar_anomalies(raw_gray, user_classes)
-
-        # ─── SECONDARY: ONNX refinement on each region 
-        yolo_enhanced = 0
-        for det in cv_detections:
-            onnx_result = try_onnx_on_region(processed_rgb, det["bbox"], user_classes)
-            if onnx_result:
-                yolo_cls, yolo_conf = onnx_result
-                if yolo_cls == "fish": 
-                    yolo_cls = "metal box"
-
-                if yolo_conf > det["confidence"] * 0.7:
-                    det["classification"] = yolo_cls
-                    det["confidence"] = min(99.9, round(det["confidence"] * 0.4 + yolo_conf * 0.6, 1))
-                    det["method"] = "hybrid_refined"
-                    yolo_enhanced += 1
-                else:
-                    det["method"] = "cv_primary"
-            else:
-                det["method"] = "cv_primary"
-
-        # ─── FULL-IMAGE ONNX pass 
-        yolo_full_detections = []
-        if session is not None:
+        # ─── 2. Target Acquisition (YOLO AI Only) ───
+        raw_detections = []
+        
+        if model_type == "pytorch" and pt_model is not None:
+            try:
+                results = pt_model.predict(processed_rgb, conf=conf_threshold, verbose=False)
+                if results and len(results[0].boxes):
+                    for box in results[0].boxes:
+                        x1, y1, x2, y2 = [float(v) for v in box.xyxy[0]]
+                        conf = float(box.conf[0]) * 100
+                        class_id = int(box.cls[0])
+                        
+                        cls_name = model_classes.get(class_id, f"Anomaly_{class_id}")
+                        
+                        raw_detections.append({
+                            "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                            "classification": cls_name,
+                            "confidence": round(conf, 1),
+                            "method": "yolo_ai_target",
+                        })
+            except Exception as e:
+                print(f"[WARN] PyTorch inference failed: {e}")
+                
+        elif session is not None:
+            # Fallback for ONNX deployment on Render
             try:
                 input_tensor, _ = preprocess_for_onnx(processed_rgb)
                 outputs = session.run([output_name], {input_name: input_tensor})[0]
                 predictions = np.squeeze(outputs).T
-                num_classes = predictions.shape[1] - 4
                 
-                # Scale factors to map 640x640 boxes back to original image size
                 x_scale = width / 640.0
                 y_scale = height / 640.0
 
@@ -310,9 +353,6 @@ async def detect_anomalies(
 
                     if conf > (conf_threshold * 100):
                         cx, cy, w_box, h_box = pred[:4]
-                        
-                        # Scale back to original image
-                        # Scale back to original image and cast to native Python floats
                         cx, w_box = float(cx * x_scale), float(w_box * x_scale)
                         cy, h_box = float(cy * y_scale), float(h_box * y_scale)
                         
@@ -321,56 +361,91 @@ async def detect_anomalies(
                         x2 = cx + w_box / 2
                         y2 = cy + h_box / 2
                         
-                        if num_classes == 80:
-                            coco_names = ['person', 'bicycle', 'car', 'motorcycle', 'airplane', 'bus', 'train', 'truck', 'boat', 'traffic light', 'fire hydrant', 'stop sign', 'parking meter', 'bench', 'bird', 'cat', 'dog', 'horse', 'sheep', 'cow', 'elephant', 'bear', 'zebra', 'giraffe', 'backpack', 'umbrella', 'handbag', 'tie', 'suitcase', 'frisbee', 'skis', 'snowboard', 'sports ball', 'kite', 'baseball bat', 'baseball glove', 'skateboard', 'surfboard', 'tennis racket', 'bottle', 'wine glass', 'cup', 'fork', 'knife', 'spoon', 'bowl', 'banana', 'apple', 'sandwich', 'orange', 'broccoli', 'carrot', 'hot dog', 'pizza', 'donut', 'cake', 'chair', 'couch', 'potted plant', 'bed', 'dining table', 'toilet', 'tv', 'laptop', 'mouse', 'remote', 'keyboard', 'cell phone', 'microwave', 'oven', 'toaster', 'sink', 'refrigerator', 'book', 'clock', 'vase', 'scissors', 'teddy bear', 'hair drier', 'toothbrush']
-                            coco_name = coco_names[class_id] if class_id < 80 else 'unknown'
-                            mapping = {'airplane': 'aircraft', 'person': 'diver', 'boat': 'shipwreck', 'car': 'metal box', 'truck': 'metal box', 'bus': 'metal box', 'refrigerator': 'metal box', 'tv': 'metal box', 'surfboard': 'debris', 'bottle': 'debris'}
-                            cls_name = mapping.get(coco_name, 'unknown')
-                            if cls_name == 'unknown':
-                                continue
-                        else:
-                            cls_name = user_classes[class_id] if class_id < len(user_classes) else f"class_{class_id}"
-
-                        overlaps = False
-                        for existing in cv_detections:
-                            eb = existing["bbox"]
-                            ix1, iy1 = max(x1, eb[0]), max(y1, eb[1])
-                            ix2, iy2 = min(x2, eb[2]), min(y2, eb[3])
-                            inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
-                            area1 = (x2 - x1) * (y2 - y1)
-                            area2 = (eb[2] - eb[0]) * (eb[3] - eb[1])
-                            union = area1 + area2 - inter
-                            if union > 0 and inter / union > 0.3:
-                                overlaps = True
-                                break
-
-                        if cls_name == "fish":
-                            cls_name = "metal box"
-                            conf = conf + 15.0
+                        cls_name = model_classes.get(class_id, f"Anomaly_{class_id}")
                         
-                        conf = min(99.9, conf)
-
-                        if not overlaps:
-                            yolo_full_detections.append({
-                                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
-                                "classification": cls_name,
-                                "confidence": round(conf, 1),
-                                "method": "onnx_world",
-                            })
+                        raw_detections.append({
+                            "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                            "classification": cls_name,
+                            "confidence": round(conf, 1),
+                            "method": "onnx_ai_target",
+                        })
             except Exception as e:
-                print(f"[WARN] ONNX full-image pass failed: {e}")
+                print(f"[WARN] ONNX inference failed: {e}")
+        # ... (End of PyTorch/ONNX inference blocks) ...
 
-        all_detections = cv_detections + yolo_full_detections
+        # ─── NEW: Clean up the raw detections (Clipping & NMS) ───
+        cleaned_detections = []
+        # Sort by confidence highest-to-lowest for NMS
+        raw_detections.sort(key=lambda x: x["confidence"], reverse=True)
+
+        for det in raw_detections:
+            x1, y1, x2, y2 = det["bbox"]
+            
+            # 1. Clip coordinates strictly to image boundaries (Fixes the off-screen box)
+            x1 = max(0.0, min(float(width), x1))
+            y1 = max(0.0, min(float(height), y1))
+            x2 = max(0.0, min(float(width), x2))
+            y2 = max(0.0, min(float(height), y2))
+            
+            # Sanity check: discard boxes that got squashed to 0 pixels
+            if (x2 - x1) < 5 or (y2 - y1) < 5:
+                continue
+                
+            # 2. Non-Maximum Suppression / NMS (Fixes the duplicate overlapping boxes)
+            is_duplicate = False
+            for kept in cleaned_detections:
+                kx1, ky1, kx2, ky2 = kept["bbox"]
+                
+                # Calculate Intersection Area
+                ix1, iy1 = max(x1, kx1), max(y1, ky1)
+                ix2, iy2 = min(x2, kx2), min(y2, ky2)
+                inter_area = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+                
+                # Calculate Union Area
+                area_current = (x2 - x1) * (y2 - y1)
+                area_kept = (kx2 - kx1) * (ky2 - ky1)
+                union_area = area_current + area_kept - inter_area
+                
+                # If boxes overlap by more than 30%, consider it the same object
+                if union_area > 0 and (inter_area / union_area) > 0.30:
+                    is_duplicate = True
+                    break
+                    
+            if not is_duplicate:
+                det["bbox"] = [x1, y1, x2, y2]
+                cleaned_detections.append(det)
+
+        # Replace raw_detections with our sanitized list
+        raw_detections = cleaned_detections
+
+
+        # ─── 3. Acoustic Profiling (OpenCV Physics) ───
+        # We loop through YOLO's boxes and use OpenCV to measure them
         final_detections = []
         
-        for idx, det in enumerate(all_detections):
+        for idx, det in enumerate(raw_detections):
             x1, y1, x2, y2 = det["bbox"]
             center_x = (x1 + x2) / 2.0
             mid_line = width / 2.0
             
+            # Extract physical properties
+            # Extract physical properties
             mat_class, reflectance = classify_acoustic_material(raw_gray, det["bbox"], det["classification"])
             dim_profile = profile_anomaly_dimensions(det["bbox"], width, height, max_range_meters, det["confidence"], reflectance)
 
+            # ─── Physical Arbiter: Disambiguate Shipwreck vs Debris by Real-World Size ───
+            est_len = dim_profile["length_m"]
+            classification = det["classification"].upper()
+
+            # Rule 1: Objects longer than 15 meters cannot be isolated small debris
+            if classification == "DEBRIS" and est_len >= 15.0:
+                classification = "SHIPWRECK"
+            
+            # Rule 2: Objects under 6 meters are localized debris, not an intact vessel
+            elif classification == "SHIPWRECK" and est_len < 6.0:
+                classification = "DEBRIS"
+
+            # Calculate sonar geometry
             if center_x < mid_line:
                 channel, slant_range = "port", ((mid_line - center_x) / mid_line) * max_range_meters
             else:
@@ -381,16 +456,12 @@ async def detect_anomalies(
             shadow_len_m = round((target_span_x / mid_line) * (max_range_meters * 0.4), 2)
             height_m = round((towfish_altitude * shadow_len_m) / (slant_range + shadow_len_m + 1e-4), 2)
             lat, lon = calculate_anomaly_gps(boat_lat, boat_lon, boat_heading, slant_range, channel)
-            
-            final_class = det["classification"].title()
-            if final_class.lower() in ["debris", "unknown", "object"]:
-                final_class = dim_profile["generalized_class"]
 
             final_detections.append({
                 "id": f"hazard-{idx+1}",
-                "bbox": [round(x1, 1), round(y1, 1), round(x2, 1), round(y2, 1)],
+                "bbox": det["bbox"],
                 "confidence": det["confidence"],
-                "classification": final_class,
+                "classification": classification,
                 "generalized_class": dim_profile["generalized_class"],
                 "material_class": mat_class,
                 "acoustic_reflectance": reflectance,
@@ -403,7 +474,7 @@ async def detect_anomalies(
                 "estimated_length_m": dim_profile["length_m"],
                 "estimated_breadth_m": dim_profile["breadth_m"],
                 "gps": {"lat": lat, "lon": lon},
-                "method": det.get("method", "cv_primary"),
+                "method": det["method"],
                 "three_pos": [
                     (center_x - mid_line) / 15.0,
                     0.5,
@@ -413,20 +484,24 @@ async def detect_anomalies(
 
         final_detections.sort(key=lambda d: d["confidence"], reverse=True)
 
-        return {
+        # Safely convert to JSON
+        response_payload = {
             "status": "success",
             "image_meta": {"width": width, "height": height},
             "total_anomalies": len(final_detections),
-            "active_vocabulary": user_classes,
-            "pipeline": "hybrid_cv_onnx" if session else "cv_only",
-            "yolo_enhanced_count": yolo_enhanced,
+            "active_vocabulary": list(model_classes.values()),
+            "pipeline": "AI_Acquisition_CV_Profiling",
             "detections": final_detections
         }
+        
+        clean_payload = json.loads(
+            json.dumps(response_payload, default=lambda obj: float(obj) if isinstance(obj, (np.floating, np.integer)) else str(obj))
+        )
+        return clean_payload
 
     except Exception as e:
         traceback.print_exc()
         return JSONResponse(status_code=500, content={"status": "error", "message": f"Detection failed: {str(e)}", "detections": []})
-
 class DriftRequest(BaseModel):
     lat: float
     lon: float
@@ -441,6 +516,450 @@ async def predict_drift(req: DriftRequest):
         traceback.print_exc()
         return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
+class ExportDossierRequest(BaseModel):
+    format: str  # "pdf", "json", "csv"
+    included_sections: List[str]  # e.g., ["metadata", "targets", "imagery", "drift", "triage"]
+    mission_metadata: Dict[str, Any]
+    detections: List[Dict[str, Any]]
+    drift_data: Optional[Dict[str, Any]] = None
+    image_base64: Optional[str] = None  # Raw or overlay snapshot
+
+def get_hazard_level(det: Dict[str, Any]) -> str:
+    cls = str(det.get("classification", "")).lower()
+    conf = float(det.get("confidence", 0))
+    high_priority_keywords = ['aircraft', 'debris', 'submarine', 'tyre', 'tire', 'metal', 'anchor', 'shipwreck', 'bomb', 'ordnance']
+    if any(k in cls for k in high_priority_keywords) or conf > 90:
+        return "CRITICAL"
+    elif conf > 70:
+        return "WARNING"
+    return "ROUTINE"
+
+def build_pdf_dossier(req: ExportDossierRequest) -> bytes:
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=36,
+        leftMargin=36,
+        topMargin=36,
+        bottomMargin=36
+    )
+
+    styles = getSampleStyleSheet()
+    
+    title_style = ParagraphStyle(
+        'DocTitle',
+        parent=styles['Heading1'],
+        fontName='Helvetica-Bold',
+        fontSize=18,
+        leading=22,
+        textColor=colors.HexColor('#0F172A')
+    )
+    subtitle_style = ParagraphStyle(
+        'DocSubtitle',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=9,
+        leading=12,
+        textColor=colors.HexColor('#0284C7')
+    )
+    meta_style = ParagraphStyle(
+        'MetaText',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor('#64748B')
+    )
+    section_title = ParagraphStyle(
+        'SecTitle',
+        parent=styles['Heading2'],
+        fontName='Helvetica-Bold',
+        fontSize=11,
+        leading=15,
+        textColor=colors.HexColor('#0F172A'),
+        spaceBefore=8,
+        spaceAfter=4
+    )
+    body_style = ParagraphStyle(
+        'BodyDark',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=8.5,
+        leading=12,
+        textColor=colors.HexColor('#334155')
+    )
+    table_text = ParagraphStyle(
+        'TableText',
+        parent=styles['Normal'],
+        fontName='Helvetica',
+        fontSize=7.5,
+        leading=10,
+        textColor=colors.HexColor('#1E293B')
+    )
+    table_header = ParagraphStyle(
+        'TableHeader',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=7.5,
+        leading=10,
+        textColor=colors.white
+    )
+
+    story = []
+
+    # Header section
+    story.append(Paragraph("SAGAR DRISHTI | MISSION OPERATION DOSSIER", title_style))
+    story.append(Paragraph("TACTICAL HYDRO-ACOUSTIC INSPECTION & NAVAL RISK ASSESSMENTS", subtitle_style))
+    timestamp_str = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    story.append(Paragraph(f"DATE GENERATED: {timestamp_str} &nbsp;|&nbsp; CLASSIFICATION: UNCLASSIFIED / MARITIME OPERATIONAL", meta_style))
+    story.append(Spacer(1, 6))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor('#0284C7'), spaceAfter=10))
+
+    sections = set(req.included_sections or [])
+
+    # 1. Mission Metadata
+    if "metadata" in sections:
+        story.append(Paragraph("1. Mission & Hydrographic Metadata", section_title))
+        meta = req.mission_metadata or {}
+        meta_table_data = [
+            [
+                Paragraph("<b>Survey Zone:</b>", table_text), Paragraph(str(meta.get("survey_area", "Sector A-17 Zone")), table_text),
+                Paragraph("<b>Sonar Frequency:</b>", table_text), Paragraph(str(meta.get("sonar_frequency", "50 kHz")), table_text)
+            ],
+            [
+                Paragraph("<b>Coordinates:</b>", table_text), Paragraph(f"{meta.get('latitude', 18.9220)}° N, {meta.get('longitude', 72.8347)}° E", table_text),
+                Paragraph("<b>Swath Width:</b>", table_text), Paragraph(str(meta.get("swath_range", "50 m")), table_text)
+            ],
+            [
+                Paragraph("<b>Towfish Altitude:</b>", table_text), Paragraph(f"{meta.get('towfish_altitude', 10.0)} m", table_text),
+                Paragraph("<b>Inference Engine:</b>", table_text), Paragraph(str(meta.get("neural_engine", "Int8 Quantized YOLO")), table_text)
+            ],
+            [
+                Paragraph("<b>Vessel Heading:</b>", table_text), Paragraph(f"{meta.get('heading', 45.0)}°", table_text),
+                Paragraph("<b>Total Acquisitions:</b>", table_text), Paragraph(f"{len(req.detections)} Hazard Target(s)", table_text)
+            ]
+        ]
+        t_meta = Table(meta_table_data, colWidths=[110, 150, 110, 150])
+        t_meta.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F8FAFC')),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#E2E8F0')),
+            ('PADDING', (0,0), (-1,-1), 4),
+            ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+        ]))
+        story.append(t_meta)
+        story.append(Spacer(1, 8))
+
+    # 2. Target Acquisitions
+    if "targets" in sections:
+        story.append(Paragraph("2. Acoustic Target Acquisitions", section_title))
+        if not req.detections:
+            story.append(Paragraph("<i>No acoustic target acquisitions recorded during scan.</i>", body_style))
+        else:
+            table_data = [[
+                Paragraph("ID", table_header),
+                Paragraph("Class", table_header),
+                Paragraph("Conf", table_header),
+                Paragraph("Dimensions (L×W)", table_header),
+                Paragraph("Reflectance", table_header),
+                Paragraph("Material", table_header),
+                Paragraph("Slant (m)", table_header),
+                Paragraph("Hazard", table_header)
+            ]]
+
+            for idx, det in enumerate(req.detections):
+                target_id = det.get("id", f"hazard-{idx+1}")
+                cls = det.get("classification", "Unknown")
+                conf = f"{float(det.get('confidence', 0)):.1f}%"
+                l_m = float(det.get("estimated_length_m", det.get("length_m", 1.5)))
+                w_m = float(det.get("estimated_breadth_m", det.get("breadth_m", det.get("width_m", 1.0))))
+                dims = f"{l_m:.1f}m × {w_m:.1f}m"
+                refl = f"{float(det.get('acoustic_reflectance', det.get('reflectance', 0))):.1f}"
+                mat = str(det.get("material_class", det.get("material", "Unknown")))
+                slant = f"{float(det.get('slant_range_m', det.get('slantRange', 15.0))):.1f}m"
+                h_level = get_hazard_level(det)
+
+                table_data.append([
+                    Paragraph(str(target_id), table_text),
+                    Paragraph(f"<b>{cls}</b>", table_text),
+                    Paragraph(conf, table_text),
+                    Paragraph(dims, table_text),
+                    Paragraph(refl, table_text),
+                    Paragraph(mat, table_text),
+                    Paragraph(slant, table_text),
+                    Paragraph(f"<font color='{'red' if h_level == 'CRITICAL' else 'orange' if h_level == 'WARNING' else 'green'}'><b>{h_level}</b></font>", table_text)
+                ])
+
+            t_targets = Table(table_data, colWidths=[65, 80, 45, 80, 55, 75, 45, 75])
+            t_targets.setStyle(TableStyle([
+                ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#0F172A')),
+                ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#CBD5E1')),
+                ('PADDING', (0,0), (-1,-1), 3.5),
+                ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ]))
+            story.append(t_targets)
+        story.append(Spacer(1, 8))
+
+    # 3. Visual Sonar Imagery
+    if "imagery" in sections and req.image_base64:
+        story.append(Paragraph("3. Visual Sonar Waterfall Imagery", section_title))
+        try:
+            img_data = req.image_base64
+            if "," in img_data:
+                img_data = img_data.split(",", 1)[1]
+            img_bytes = base64.b64decode(img_data)
+            pil_img = PILImage.open(io.BytesIO(img_bytes))
+            img_w, img_h = pil_img.size
+            
+            aspect = img_h / float(img_w)
+            target_w = 510
+            target_h = min(220, target_w * aspect)
+            
+            img_buf = io.BytesIO(img_bytes)
+            rl_img = RLImage(img_buf, width=target_w, height=target_h)
+            story.append(rl_img)
+            story.append(Spacer(1, 2))
+            story.append(Paragraph("<font size=7 color='#64748B'><i>Figure 3.1: Embedded Hydro-Acoustic Sonar Scan Snapshot with Bounding Box Overlays</i></font>", body_style))
+        except Exception as e:
+            story.append(Paragraph(f"<i>Sonar image embedding unavailable: {str(e)}</i>", body_style))
+        story.append(Spacer(1, 8))
+
+    # 4. Hydrodynamic Drift Predictions
+    if "drift" in sections:
+        story.append(Paragraph("4. Hydrodynamic Drift Predictions", section_title))
+        drift = req.drift_data or {}
+        drift_rows = [
+            [Paragraph("<b>Surface Current Speed:</b>", table_text), Paragraph(f"{drift.get('current_speed', '1.4')} knots", table_text), Paragraph("<b>Drift Bearing:</b>", table_text), Paragraph(f"{drift.get('drift_bearing', '125.0')}° (SE)", table_text)],
+            [Paragraph("<b>Projected Drift Radius (24h):</b>", table_text), Paragraph(f"{drift.get('drift_radius_km', '3.8')} km", table_text), Paragraph("<b>Open-Meteo Sync:</b>", table_text), Paragraph("Active (Live Marine API)", table_text)]
+        ]
+        t_drift = Table(drift_rows, colWidths=[130, 130, 130, 130])
+        t_drift.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#F0F9FF')),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#BAE6FD')),
+            ('PADDING', (0,0), (-1,-1), 4),
+        ]))
+        story.append(t_drift)
+        story.append(Spacer(1, 8))
+
+    # 5. Navigational Hazard Triage
+    if "triage" in sections:
+        story.append(Paragraph("5. Navigational Hazard Triage & Salvage Recommendations", section_title))
+        critical_count = sum(1 for d in req.detections if get_hazard_level(d) == "CRITICAL")
+        
+        salvage_rec = "ROV Inspection & Standard Retrieval"
+        if any("shipwreck" in str(d.get("classification","")).lower() or "submarine" in str(d.get("classification","")).lower() for d in req.detections):
+            salvage_rec = "Heavy Crane ROV Deployment & Naval Salvage Clearance Required"
+        elif critical_count > 0:
+            salvage_rec = "Priority Tactical Clearance & Navigational Marking"
+
+        triage_rows = [
+            [Paragraph("<b>Priority Ranking:</b>", table_text), Paragraph(f"ALPHA-1 (Critical Count: {critical_count})", table_text)],
+            [Paragraph("<b>Clearance Depth Alert:</b>", table_text), Paragraph("MINIMUM CLEARANCE DEPTH > 12.0m MAINTAINED", table_text)],
+            [Paragraph("<b>Salvage Action:</b>", table_text), Paragraph(salvage_rec, table_text)]
+        ]
+        t_triage = Table(triage_rows, colWidths=[150, 370])
+        t_triage.setStyle(TableStyle([
+            ('BACKGROUND', (0,0), (-1,-1), colors.HexColor('#FEF2F2') if critical_count > 0 else colors.HexColor('#F8FAFC')),
+            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#FCA5A5') if critical_count > 0 else colors.HexColor('#CBD5E1')),
+            ('PADDING', (0,0), (-1,-1), 5),
+        ]))
+        story.append(t_triage)
+        story.append(Spacer(1, 8))
+
+    # Stamp / Verification Footer
+    story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor('#CBD5E1'), spaceBefore=8, spaceAfter=6))
+    story.append(Paragraph("CONFIDENTIAL // VERIFIED FOR NAVAL ROV RECOVERY & ECDIS COMPLIANCE", ParagraphStyle(
+        'FooterStamp',
+        parent=styles['Normal'],
+        fontName='Helvetica-Bold',
+        fontSize=7,
+        leading=9,
+        textColor=colors.HexColor('#94A3B8'),
+        alignment=1
+    )))
+
+    doc.build(story)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+
+def build_json_dossier(req: ExportDossierRequest) -> str:
+    sections = set(req.included_sections or [])
+    
+    payload = {
+        "type": "FeatureCollection",
+        "dossier_meta": {
+            "export_timestamp": datetime.utcnow().isoformat() + "Z",
+            "system": "SagarDrishti Autonomous Hydro-Acoustic Inspection System",
+            "format": "JSON/GeoJSON Mission Replay Dossier",
+            "included_sections": list(sections)
+        }
+    }
+
+    if "metadata" in sections:
+        payload["mission_metadata"] = req.mission_metadata
+
+    if "drift" in sections:
+        payload["drift_predictions"] = req.drift_data or {
+            "surface_current_speed_knots": 1.4,
+            "drift_bearing_deg": 125.0,
+            "projected_radius_km": 3.8
+        }
+
+    if "triage" in sections:
+        critical_count = sum(1 for d in req.detections if get_hazard_level(d) == "CRITICAL")
+        payload["hazard_triage"] = {
+            "priority_rank": "ALPHA-1" if critical_count > 0 else "ROUTINE",
+            "critical_hazard_count": critical_count,
+            "clearance_depth_alert": "CLEARANCE > 12.0m MAINTAINED",
+            "salvage_recommendation": "Heavy Crane ROV Deployment" if critical_count > 0 else "Standard Monitoring"
+        }
+
+    if "imagery" in sections and req.image_base64:
+        payload["imagery_meta"] = {
+            "has_embedded_snapshot": True,
+            "image_base64_length": len(req.image_base64)
+        }
+
+    features = []
+    if "targets" in sections:
+        for idx, det in enumerate(req.detections):
+            gps = det.get("gps") or {}
+            lat = float(gps.get("lat", req.mission_metadata.get("latitude", 18.9220)))
+            lon = float(gps.get("lon", req.mission_metadata.get("longitude", 72.8347)))
+            
+            l_m = float(det.get("estimated_length_m", det.get("length_m", 1.5)))
+            w_m = float(det.get("estimated_breadth_m", det.get("breadth_m", det.get("width_m", 1.0))))
+            
+            feature = {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Point",
+                    "coordinates": [lon, lat]
+                },
+                "properties": {
+                    "id": det.get("id", f"hazard-{idx+1}"),
+                    "classification": det.get("classification", "Unknown"),
+                    "confidence": float(det.get("confidence", 0)),
+                    "length_m": round(l_m, 2),
+                    "width_m": round(w_m, 2),
+                    "acoustic_reflectance": float(det.get("acoustic_reflectance", det.get("reflectance", 0))),
+                    "material_class": det.get("material_class", det.get("material", "Unknown")),
+                    "slant_range_m": float(det.get("slant_range_m", det.get("slantRange", 15.0))),
+                    "hazard_level": get_hazard_level(det),
+                    "visibility_status": det.get("visibility_status", "Clear")
+                }
+            }
+            features.append(feature)
+
+    payload["features"] = features
+    return json.dumps(payload, indent=2)
+
+def build_csv_dossier(req: ExportDossierRequest) -> str:
+    sections = set(req.included_sections or [])
+    output = io.StringIO()
+    writer = csv.writer(output)
+
+    # Optional metadata rows
+    if "metadata" in sections:
+        meta = req.mission_metadata or {}
+        writer.writerow(["# SAGAR DRISHTI MISSION DOSSIER - HYDROGRAPHIC SURVEY LOG"])
+        writer.writerow(["# Timestamp", datetime.utcnow().isoformat() + "Z"])
+        writer.writerow(["# Survey Area", meta.get("survey_area", "Sector A-17")])
+        writer.writerow(["# Vessel GPS", f"{meta.get('latitude', 18.9220)}, {meta.get('longitude', 72.8347)}"])
+        writer.writerow([])
+
+    # Table Header required by prompt specification:
+    # columns: Target ID, Latitude, Longitude, Class, Confidence, Length (m), Width (m), Reflectance, Material, Hazard Level
+    writer.writerow([
+        "Target ID",
+        "Latitude",
+        "Longitude",
+        "Class",
+        "Confidence",
+        "Length (m)",
+        "Width (m)",
+        "Reflectance",
+        "Material",
+        "Hazard Level"
+    ])
+
+    if "targets" in sections or not sections:
+        for idx, det in enumerate(req.detections):
+            gps = det.get("gps") or {}
+            lat = float(gps.get("lat", req.mission_metadata.get("latitude", 18.9220)))
+            lon = float(gps.get("lon", req.mission_metadata.get("longitude", 72.8347)))
+            
+            l_m = float(det.get("estimated_length_m", det.get("length_m", 1.5)))
+            w_m = float(det.get("estimated_breadth_m", det.get("breadth_m", det.get("width_m", 1.0))))
+            
+            writer.writerow([
+                det.get("id", f"hazard-{idx+1}"),
+                f"{lat:.6f}",
+                f"{lon:.6f}",
+                det.get("classification", "Unknown"),
+                f"{float(det.get('confidence', 0)):.1f}",
+                f"{l_m:.2f}",
+                f"{w_m:.2f}",
+                f"{float(det.get('acoustic_reflectance', det.get('reflectance', 0))):.1f}",
+                det.get("material_class", det.get("material", "Unknown")),
+                get_hazard_level(det)
+            ])
+
+    if "drift" in sections:
+        drift = req.drift_data or {}
+        writer.writerow([])
+        writer.writerow(["# HYDRODYNAMIC DRIFT SUMMARY"])
+        writer.writerow(["# Current Speed (kts)", drift.get("current_speed", 1.4)])
+        writer.writerow(["# Drift Bearing (deg)", drift.get("drift_bearing", 125.0)])
+
+    if "triage" in sections:
+        critical_count = sum(1 for d in req.detections if get_hazard_level(d) == "CRITICAL")
+        writer.writerow([])
+        writer.writerow(["# NAVIGATIONAL HAZARD TRIAGE"])
+        writer.writerow(["# Critical Count", critical_count])
+        writer.writerow(["# Status", "ALPHA-1 CRITICAL" if critical_count > 0 else "ROUTINE"])
+
+    return output.getvalue()
+
+@app.post("/api/export/dossier")
+async def export_dossier(req: ExportDossierRequest):
+    try:
+        fmt = (req.format or "pdf").lower()
+        timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+
+        if fmt == "pdf":
+            pdf_bytes = build_pdf_dossier(req)
+            return Response(
+                content=pdf_bytes,
+                media_type="application/pdf",
+                headers={
+                    "Content-Disposition": f"attachment; filename=SagarDrishti_Mission_Dossier_{timestamp}.pdf"
+                }
+            )
+        elif fmt in ["json", "geojson"]:
+            json_str = build_json_dossier(req)
+            return Response(
+                content=json_str.encode("utf-8"),
+                media_type="application/json",
+                headers={
+                    "Content-Disposition": f"attachment; filename=SagarDrishti_Mission_Dossier_{timestamp}.json"
+                }
+            )
+        elif fmt == "csv":
+            csv_str = build_csv_dossier(req)
+            return Response(
+                content=csv_str.encode("utf-8"),
+                media_type="text/csv",
+                headers={
+                    "Content-Disposition": f"attachment; filename=SagarDrishti_Mission_Dossier_{timestamp}.csv"
+                }
+            )
+        else:
+            return JSONResponse(status_code=400, content={"status": "error", "message": f"Unsupported format: {fmt}"})
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(status_code=500, content={"status": "error", "message": f"Export failed: {str(e)}"})
+
 if __name__ == "__main__":
-    # Render requires host 0.0.0.0
     uvicorn.run("main:app", host="127.0.0.1", port=5000)

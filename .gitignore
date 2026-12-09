@@ -1,6 +1,3 @@
-
-*.pt
-*.onnx
 *.bin
 backend/weights/
 backend/.venv

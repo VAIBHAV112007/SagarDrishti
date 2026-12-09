@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import Seabed3DView from '../components/Seabed3DView';
+import SonarImageOverlay from '../components/SonarImageOverlay';
+import ExportDossierModal from '../components/ExportDossierModal';
 import { generateSonarPdfReport } from '../utils/generatePdfReport';
 import { MissionContext } from '../context/MissionContext';
 
@@ -30,9 +32,11 @@ export default function Home() {
   const [isDragOver, setIsDragOver] = useState(false);
   const [detectionMode, setDetectionMode] = useState('auto'); // 'auto' | 'manual'
   const [manualClasses, setManualClasses] = useState('debris, submarine, tyre, metal, anchor, shipwreck');
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
 
   const fileInputRef = useRef(null);
   const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://sagardrishti-ai-uiv2.onrender.com' || 'https://sagardrishti-ai-85oc.onrender.com';
+  // const API_BASE = 'http://127.0.0.1:5000';
 
   const defaultAutoClasses = 'aircraft, debris, submarine, tyres, metals, anchors, shipwrecks, fish, living plants, animals';
   const highPriorityKeywords = ['aircraft', 'debris', 'submarine', 'tyre', 'tyres', 'metal', 'metals', 'anchor', 'anchors', 'shipwreck', 'shipwrecks'];
@@ -320,7 +324,7 @@ export default function Home() {
   };
 
   return (
-    <div className="flex flex-col gap-6 w-full font-sans pb-10">
+    <div className="flex flex-col gap-6 w-full font-inter pb-10">
 
       {/* Header */}
       <header className="flex flex-wrap justify-between items-center bg-white border border-slate-200 p-5 rounded-xl shadow-sm gap-4">
@@ -469,27 +473,11 @@ export default function Home() {
               </div>
               <div className="flex-1 p-3 bg-slate-900 relative flex items-center justify-center bg-[radial-gradient(#1e293b_1px,transparent_1px)] [background-size:16px_16px] min-h-[300px]">
                 {previewUrl ? (
-                  <div className="relative inline-block border-2 border-slate-700 rounded bg-black max-w-full">
-                    <img src={previewUrl} alt="Sonar Data" className="max-h-[400px] w-auto opacity-90 block object-contain" />
-                    {detections.map((d, i) => {
-                      const high = isHighPriority(d.classification);
-                      const left = (d.bbox?.[0] / imageMeta.width) * 100 || 0;
-                      const top = (d.bbox?.[1] / imageMeta.height) * 100 || 0;
-                      const width = ((d.bbox?.[2] - d.bbox?.[0]) / imageMeta.width) * 100 || 15;
-                      const height = ((d.bbox?.[3] - d.bbox?.[1]) / imageMeta.height) * 100 || 15;
-                      return (
-                        <div
-                          key={i}
-                          className={`absolute border ${high ? 'border-red-400 bg-red-500/20' : 'border-sky-400 bg-sky-500/20'}`}
-                          style={{ left: `${left}%`, top: `${top}%`, width: `${width}%`, height: `${height}%` }}
-                        >
-                          <span className={`absolute -top-5 left-0 px-1 py-0.5 rounded text-[9px] font-bold shadow-sm whitespace-nowrap ${high ? 'bg-red-500 text-white' : 'bg-sky-500 text-white'}`}>
-                            {d.classification}
-                          </span>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  <SonarImageOverlay 
+                    imageUrl={previewUrl}
+                    imageMeta={imageMeta}
+                    detections={detections}
+                  />
                 ) : (
                   <div className="text-slate-500 font-medium text-xs flex flex-col items-center">
                     <Settings className="w-6 h-6 text-slate-600 mb-2 opacity-50" />
@@ -558,7 +546,7 @@ export default function Home() {
             </div>
             <div className="p-4 border-t border-slate-200 bg-slate-50 rounded-b-xl flex flex-col gap-3">
               <h3 className="text-xs font-bold text-slate-500 uppercase">Reporting Engine</h3>
-              <button onClick={handleExportPDF} className="w-full bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2 rounded flex items-center justify-center gap-2 transition text-sm cursor-pointer shadow-md shadow-slate-900/10">
+              <button onClick={() => setIsExportModalOpen(true)} className="w-full bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2 rounded flex items-center justify-center gap-2 transition text-sm cursor-pointer shadow-md shadow-slate-900/10">
                 <FileText className="w-4 h-4" /> Export Operations Dossier
               </button>
             </div>
@@ -600,6 +588,23 @@ export default function Home() {
         </div>
         <Seabed3DView detections={detections} />
       </div>
+
+      {/* Dynamic Multi-Format Mission Dossier Export Modal */}
+      <ExportDossierModal
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        missionMetadata={{
+          surveyArea: 'Sector A-17 Zone',
+          frequency: '50 kHz',
+          range: 'Auto Swath (50m)',
+          model: detectionMode.toUpperCase(),
+          latitude: 18.9220,
+          longitude: 72.8347
+        }}
+        detections={detections}
+        previewUrl={previewUrl}
+        apiBase={API_BASE}
+      />
 
     </div>
   );
